@@ -128,7 +128,8 @@ mod tests {
         assert!(is_persian());
         assert_eq!(tr("step-welcome"), "خوش\u{200c}آمدید");
         assert_eq!(tr("lang-switch-label"), "English");
-        assert_ne!(tr("settings-grub-mode"), "settings-grub-mode");
+        assert_ne!(tr("settings-bl-grub-uefi"), "settings-bl-grub-uefi");
+        assert_ne!(tr("settings-bl-grub-bios"), "settings-bl-grub-bios");
         assert_ne!(tr("mig-item-documents"), "mig-item-documents");
         assert_ne!(tr("install-phase-0"), "install-phase-0");
         assert!(

@@ -259,7 +259,11 @@ pub fn run_plugin_validate(
 
     if let Some(mut stdin) = child.stdin.take() {
         let payload = serde_json::to_string(answer)?;
-        stdin.write_all(payload.as_bytes())?;
+        if let Err(e) = stdin.write_all(payload.as_bytes()) {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(e.into());
+            }
+        }
     }
     let output = child.wait_with_output()?;
     if output.status.success() {

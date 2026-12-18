@@ -8,8 +8,8 @@ use std::f64::consts::FRAC_PI_2;
 use std::rc::Rc;
 
 use crate::{configure_combo_row, format_gib, format_mib, set_a11y_label, SharedState};
-use parch_installer_core::config::{get_str, get_u64};
-use parch_installer_core::disk::{effective_swap_mib, partition_path};
+use parch_installer_core::config::{get_f64, get_str, get_u64};
+use parch_installer_core::disk::{effective_swap_mib, parent_disk_path, partition_path};
 use parch_installer_core::model::{
     is_extended_part_type, is_mbr_table, AlongsideConfig, BootloaderBackend, DiskInfo,
     FilesystemType, ManualPartitionConfig, PartitionInfo, PartitionMode, PartitionOpKind,
@@ -204,6 +204,8 @@ mod imp {
         pub alongside_esp_row: TemplateChild<adw::ActionRow>,
         #[template_child]
         pub alongside_alloc_title: TemplateChild<gtk4::Label>,
+        #[template_child]
+        pub alongside_labels_box: TemplateChild<gtk4::Box>,
         #[template_child]
         pub alongside_left_label: TemplateChild<gtk4::Label>,
         #[template_child]
@@ -429,8 +431,11 @@ impl PartitionPage {
         };
         imp.swap_row.set_selected(swap_idx);
 
+        imp.alongside_labels_box
+            .set_direction(gtk4::TextDirection::Ltr);
         imp.alongside_split_bar
             .set_direction(gtk4::TextDirection::Ltr);
+        imp.alongside_scale.set_direction(gtk4::TextDirection::Ltr);
         imp.manual_partition_bar
             .set_direction(gtk4::TextDirection::Ltr);
         imp.refresh_disks_btn
@@ -753,15 +758,12 @@ impl PartitionPage {
         imp.pending_ops_group
             .set_title(&crate::tr("part-pending-ops"));
 
-        let (cur_mode, cur_fs, cur_swap) = {
+        let (cur_mode, cur_swap) = {
             let st = state.borrow();
-            (
-                st.request.storage.mode,
-                st.request.storage.filesystem,
-                st.request.storage.swap_mode,
-            )
+            (st.request.storage.mode, st.request.storage.swap_mode)
         };
-        let al_fs_sel = imp.alongside_fs_row.selected();
+        let erase_fs_sel = imp.fs_row.selected().min(1);
+        let al_fs_sel = imp.alongside_fs_row.selected().min(1);
 
         imp.syncing_ui.set(true);
         let m_erase = crate::tr("part-mode-erase-label");
@@ -783,12 +785,8 @@ impl PartitionPage {
         imp.fs_row.set_model(Some(&fs_list));
         imp.alongside_fs_row
             .set_model(Some(&gtk4::StringList::new(&[&fs_btrfs, &fs_ext4])));
-        let fs_idx = match cur_fs {
-            FilesystemType::Btrfs => 0,
-            FilesystemType::Ext4 => 1,
-        };
-        imp.fs_row.set_selected(fs_idx);
-        imp.alongside_fs_row.set_selected(al_fs_sel.min(1));
+        imp.fs_row.set_selected(erase_fs_sel);
+        imp.alongside_fs_row.set_selected(al_fs_sel);
 
         let sw_file = crate::tr("part-swap-file");
         let sw_fhib = crate::tr("part-swap-file-hib");
@@ -809,7 +807,7 @@ impl PartitionPage {
         imp.syncing_ui.set(false);
 
         self.refresh_mode_visibility(&state.borrow());
-        self.configure_alongside_slider(state);
+        self.update_alongside_split_labels(state);
         self.render_manual_editor(state);
         self.sync_targets(state);
     }
@@ -1407,10 +1405,32 @@ impl PartitionPage {
                         seg.slot.size_mib + prev_free
                     }
                 };
-                let min_mib = seg
-                    .slot
-                    .size_mib
-                    .min(if seg.slot.size_mib > 256 { 128 } else { 32 });
+                let part_meta = disk
+                    .partitions
+                    .iter()
+                    .find(|p| p.path == seg.slot.partition_path)
+                    .cloned();
+                let probed_min_mib = if !seg.slot.is_new && !seg.slot.format_pending {
+                    part_meta
+                        .as_ref()
+                        .and_then(|p| p.estimated_min_bytes)
+                        .map(|b| b.div_ceil(1024 * 1024).max(128))
+                } else {
+                    None
+                };
+                let hib_locked = !seg.slot.is_new
+                    && !seg.slot.format_pending
+                    && part_meta.as_ref().is_some_and(|p| p.hibernated_ntfs);
+                let mut min_mib =
+                    seg.slot
+                        .size_mib
+                        .min(if seg.slot.size_mib > 256 { 128 } else { 32 });
+                if let Some(p_min) = probed_min_mib {
+                    min_mib = min_mib.max(p_min.min(seg.slot.size_mib));
+                }
+                if hib_locked {
+                    min_mib = seg.slot.size_mib;
+                }
                 let total_mib = slots.iter().map(|s| s.size_mib).sum::<u64>().max(1);
                 let px_per_mib =
                     ((imp.manual_partition_bar.width().max(200) - 8) as f64) / (total_mib as f64);
@@ -1480,11 +1500,18 @@ impl PartitionPage {
             drag.connect_drag_end(move |_, _, _| {
                 let taken = dc.borrow_mut().take();
                 let preview = obj_c.imp().drag_preview.borrow_mut().take();
-                obj_c.imp().manual_bar_hint.set_text(
-                    "Tip: Click a partition or drag its border handles to resize into adjacent free space.",
-                );
+                obj_c
+                    .imp()
+                    .manual_bar_hint
+                    .set_text(&crate::tr("part-manual-hint"));
                 if let (Some(ctx), Some(ov)) = (taken, preview) {
-                    obj_c.apply_manual_resize(&st_c, &ctx.disk, ctx.slot_idx, ov.start_mib, ov.size_mib);
+                    obj_c.apply_manual_resize(
+                        &st_c,
+                        &ctx.disk,
+                        ctx.slot_idx,
+                        ov.start_mib,
+                        ov.size_mib,
+                    );
                 } else {
                     obj_c.imp().manual_partition_bar.queue_draw();
                 }
@@ -1615,6 +1642,7 @@ impl PartitionPage {
                     slots.push(Self::slot_from_part(disk, &p, "extended", false));
                 } else {
                     let mut inner_cur = (p_start + 1).min(ext_end);
+                    let mut max_inner_end = p_start + p_size;
                     for lp in &inner_parts {
                         let ls = (lp.start_bytes / (1024 * 1024)).max(1);
                         let lsz = (lp.size_bytes / (1024 * 1024)).max(1);
@@ -1623,6 +1651,7 @@ impl PartitionPage {
                         }
                         slots.push(Self::slot_from_part(disk, lp, "logical", true));
                         inner_cur = inner_cur.max(ls + lsz + 1);
+                        max_inner_end = max_inner_end.max(ls + lsz);
                     }
                     if ext_end > inner_cur && (ext_end - inner_cur) >= 16 {
                         slots.push(DiskSlot::free(
@@ -1632,6 +1661,7 @@ impl PartitionPage {
                             true,
                         ));
                     }
+                    cursor = cursor.max(max_inner_end);
                 }
                 cursor = cursor.max(ext_end);
             } else {
@@ -1665,7 +1695,7 @@ impl PartitionPage {
                     continue;
                 }
             }
-            if !s.is_free || s.size_mib >= 16 {
+            if !s.is_free || s.size_mib >= 1 {
                 merged.push(s);
             }
         }
@@ -1726,11 +1756,25 @@ impl PartitionPage {
             .collect();
         *imp.eligible_disks.borrow_mut() = eligible.clone();
 
+        let is_esp_part = |p: &PartitionInfo| {
+            p.part_type
+                .eq_ignore_ascii_case("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+                || p.flags
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case("esp") || f.eq_ignore_ascii_case("boot"))
+        };
+        let is_vfat_efi_candidate = |p: &PartitionInfo| {
+            p.fs_type.eq_ignore_ascii_case("vfat") && p.size_bytes <= 2 * 1024 * 1024 * 1024
+        };
         let system_efi = eligible
             .iter()
             .flat_map(|d| d.partitions.iter())
-            .find(|p| {
-                p.fs_type.eq_ignore_ascii_case("vfat") && p.size_bytes <= 2 * 1024 * 1024 * 1024
+            .find(|p| is_vfat_efi_candidate(p) && is_esp_part(p))
+            .or_else(|| {
+                eligible
+                    .iter()
+                    .flat_map(|d| d.partitions.iter())
+                    .find(|p| is_vfat_efi_candidate(p))
             })
             .map(|p| p.path.clone());
 
@@ -1742,6 +1786,13 @@ impl PartitionPage {
         imp.disk_tables.borrow_mut().clear();
         imp.disk_extended.borrow_mut().clear();
         imp.alongside_options.borrow_mut().clear();
+        imp.selected_slot_idx.set(-1);
+        {
+            let mut st = state.borrow_mut();
+            st.request.storage.operations.clear();
+            st.request.storage.alongside = None;
+            st.request.storage.manual = None;
+        }
 
         for d in &eligible {
             let kind = if d.is_rotational { "HDD" } else { "SSD/NVMe" };
@@ -1770,9 +1821,8 @@ impl PartitionPage {
             let efi_on_disk = d
                 .partitions
                 .iter()
-                .find(|p| {
-                    p.fs_type.eq_ignore_ascii_case("vfat") && p.size_bytes <= 2 * 1024 * 1024 * 1024
-                })
+                .find(|p| is_vfat_efi_candidate(p) && is_esp_part(p))
+                .or_else(|| d.partitions.iter().find(|p| is_vfat_efi_candidate(p)))
                 .map(|p| p.path.clone());
 
             let (chosen_efi, from_other) = match (&efi_on_disk, &system_efi) {
@@ -1802,8 +1852,10 @@ impl PartitionPage {
                 }
             }
 
-            let (new_root_number, part_type, mbr_slots_full) = Self::next_partition_alloc(d, false);
             for p in &d.partitions {
+                let p_in_ext = is_mbr_table(&d.partition_table) && p.number >= 5;
+                let (new_root_number, part_type, mbr_slots_full) =
+                    Self::next_partition_alloc(d, p_in_ext);
                 let fs_desc = if p.fs_type.is_empty() {
                     "unformatted"
                 } else {
@@ -1849,6 +1901,7 @@ impl PartitionPage {
             d_labels.push("No eligible non-live disks detected".to_string());
         }
         let d_refs: Vec<&str> = d_labels.iter().map(String::as_str).collect();
+        imp.syncing_ui.set(true);
         imp.disk_row
             .set_model(Some(&gtk4::StringList::new(&d_refs)));
         imp.manual_disk_row
@@ -1895,6 +1948,7 @@ impl PartitionPage {
         let al_refs: Vec<&str> = al_labels.iter().map(String::as_str).collect();
         imp.alongside_target_row
             .set_model(Some(&gtk4::StringList::new(&al_refs)));
+        imp.syncing_ui.set(false);
 
         self.configure_alongside_slider(state);
         self.configure_erase_home_slider(state);
@@ -2024,8 +2078,10 @@ impl PartitionPage {
                 }
             }
 
-            let (new_home_number, part_type, mbr_slots_full) = Self::next_partition_alloc(d, false);
             for p in &d.partitions {
+                let p_in_ext = is_mbr_table(&d.partition_table) && p.number >= 5;
+                let (new_home_number, part_type, mbr_slots_full) =
+                    Self::next_partition_alloc(d, p_in_ext);
                 let p_mib = p.size_bytes / (1024 * 1024);
                 let shrinkable = matches!(
                     p.fs_type.to_lowercase().as_str(),
@@ -2233,22 +2289,32 @@ impl PartitionPage {
 
         let obj_c = self.clone();
         let st_c = Rc::clone(state);
+        let req_root = root_part;
         glib::timeout_add_local(std::time::Duration::from_millis(60), move || {
-            if let Ok(pr) = rx.try_recv() {
-                let imp = obj_c.imp();
-                let inspected = pr.root_partition.clone();
-                imp.refresh_home_probes
-                    .borrow_mut()
-                    .insert(inspected.clone(), pr);
-                if imp.refresh_home_probing.borrow().as_deref() == Some(inspected.as_str()) {
-                    *imp.refresh_home_probing.borrow_mut() = None;
+            match rx.try_recv() {
+                Ok(pr) => {
+                    let imp = obj_c.imp();
+                    let inspected = pr.root_partition.clone();
+                    imp.refresh_home_probes
+                        .borrow_mut()
+                        .insert(inspected.clone(), pr);
+                    if imp.refresh_home_probing.borrow().as_deref() == Some(inspected.as_str()) {
+                        *imp.refresh_home_probing.borrow_mut() = None;
+                    }
+                    obj_c.rebuild_refresh_home_targets(&st_c);
+                    obj_c.update_refresh_home_ui(&st_c);
+                    obj_c.sync_targets(&st_c);
+                    glib::ControlFlow::Break
                 }
-                obj_c.rebuild_refresh_home_targets(&st_c);
-                obj_c.update_refresh_home_ui(&st_c);
-                obj_c.sync_targets(&st_c);
-                return glib::ControlFlow::Break;
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let imp = obj_c.imp();
+                    if imp.refresh_home_probing.borrow().as_deref() == Some(req_root.as_str()) {
+                        *imp.refresh_home_probing.borrow_mut() = None;
+                    }
+                    glib::ControlFlow::Break
+                }
             }
-            glib::ControlFlow::Continue
         });
     }
 
@@ -2451,12 +2517,18 @@ impl PartitionPage {
         let max_root_gib = (((max_root_mib as f64) / 1024.0) * 10.0).floor() / 10.0;
         let min_root_gib = 12.0;
 
+        let prev_val = imp.erase_root_size_row.value();
         imp.syncing_erase_home.set(true);
         if max_root_gib >= min_root_gib {
             let def_gib =
                 (((usable_mib as f64 / 1024.0) * 0.35).clamp(min_root_gib, 50.0)).min(max_root_gib);
             let def_gib = (def_gib * 2.0).round() / 2.0;
-            let adj = gtk4::Adjustment::new(def_gib, min_root_gib, max_root_gib, 1.0, 4.0, 0.0);
+            let chosen_gib = if prev_val >= min_root_gib && prev_val <= max_root_gib {
+                prev_val
+            } else {
+                def_gib
+            };
+            let adj = gtk4::Adjustment::new(chosen_gib, min_root_gib, max_root_gib, 1.0, 4.0, 0.0);
             imp.erase_root_size_row.set_digits(1);
             imp.erase_root_size_row.set_adjustment(Some(&adj));
             imp.erase_root_size_row.set_sensitive(true);
@@ -2539,13 +2611,29 @@ impl PartitionPage {
             max_new_gib
         };
 
+        let prev_gib = imp.alongside_spin_row.value();
+        let chosen_gib = if prev_gib >= min_new_gib
+            && prev_gib <= max_new_gib
+            && state
+                .borrow()
+                .request
+                .storage
+                .alongside
+                .as_ref()
+                .is_some_and(|a| a.disk_path == opt.disk.path)
+        {
+            prev_gib
+        } else {
+            default_new_gib
+        };
+
         imp.syncing_alongside.set(true);
-        let adj = gtk4::Adjustment::new(default_new_gib, min_new_gib, max_new_gib, 0.5, 2.0, 0.0);
+        let adj = gtk4::Adjustment::new(chosen_gib, min_new_gib, max_new_gib, 0.5, 2.0, 0.0);
         imp.alongside_scale.set_adjustment(&adj);
         imp.alongside_spin_row.set_digits(1);
         imp.alongside_spin_row.set_adjustment(Some(&adj));
         imp.syncing_alongside.set(false);
-        self.update_alongside_split_labels_internal(opt, default_new_gib);
+        self.update_alongside_split_labels_internal(opt, chosen_gib);
         imp.alongside_split_bar.queue_draw();
     }
 
@@ -3871,11 +3959,35 @@ impl PartitionPage {
                     mp_raw.to_string()
                 };
                 let new_fmt = fmt_c.is_active();
+                let probed_fs = obj_c
+                    .imp()
+                    .disks
+                    .borrow()
+                    .iter()
+                    .flat_map(|d| d.partitions.iter())
+                    .find(|p| p.path == slot.partition_path)
+                    .map(|p| {
+                        if p.fs_type.is_empty() {
+                            "unformatted".to_string()
+                        } else {
+                            p.fs_type.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| slot.filesystem.clone());
                 let new_fs = if new_fmt {
                     fs_opts[fs_c.selected() as usize].to_string()
                 } else {
-                    slot.filesystem.clone()
+                    probed_fs
                 };
+                let orig_flags = obj_c
+                    .imp()
+                    .disks
+                    .borrow()
+                    .iter()
+                    .flat_map(|d| d.partitions.iter())
+                    .find(|p| p.path == slot.partition_path)
+                    .map(|p| p.flags.clone())
+                    .unwrap_or_default();
                 let new_lbl = lbl_c.text().trim().to_string();
                 let new_flags = if bg_c.is_active() {
                     vec!["bios_grub".into()]
@@ -3952,7 +4064,7 @@ impl PartitionPage {
                             part_type: slot.part_type.clone(),
                             summary: format!("Format {} as {new_fs}{mp_note}", slot.partition_path),
                         });
-                    } else if !new_flags.is_empty() {
+                    } else if !new_flags.is_empty() || !orig_flags.is_empty() {
                         st.request.storage.operations.push(PartitionOperation {
                             kind: PartitionOpKind::EditFlags,
                             disk_path: disk.path.clone(),
@@ -3968,11 +4080,15 @@ impl PartitionPage {
                             flags: new_flags.clone(),
                             table_type: tbl.clone(),
                             part_type: slot.part_type.clone(),
-                            summary: format!(
-                                "Set flags {} on {}",
-                                new_flags.join(","),
-                                slot.partition_path
-                            ),
+                            summary: if new_flags.is_empty() {
+                                format!("Clear flags on {}", slot.partition_path)
+                            } else {
+                                format!(
+                                    "Set flags {} on {}",
+                                    new_flags.join(","),
+                                    slot.partition_path
+                                )
+                            },
                         });
                     }
                 }
@@ -4016,9 +4132,29 @@ impl PartitionPage {
             })
             .unwrap_or(0);
         let max_mib = max_right_mib + prev_free_mib;
-        let min_mib = slot
+        let part_meta = state
+            .borrow()
+            .probe
+            .disks
+            .iter()
+            .flat_map(|d| d.partitions.iter())
+            .find(|p| p.path == slot.partition_path)
+            .cloned();
+        let mut min_mib = slot
             .size_mib
             .min(if slot.size_mib > 256 { 128 } else { 32 });
+        if !slot.is_new && !slot.format_pending {
+            if let Some(p_min) = part_meta
+                .as_ref()
+                .and_then(|p| p.estimated_min_bytes)
+                .map(|b| b.div_ceil(1024 * 1024).max(128))
+            {
+                min_mib = min_mib.max(p_min.min(slot.size_mib));
+            }
+            if part_meta.as_ref().is_some_and(|p| p.hibernated_ntfs) {
+                min_mib = slot.size_mib;
+            }
+        }
 
         let dlg = adw::Dialog::builder()
             .title(format!("Resize {}", slot.partition_path))
@@ -4173,15 +4309,11 @@ impl PartitionPage {
                             let old_path = s.partition_path.clone();
                             s.number -= 1;
                             s.partition_path = partition_path(&disk.path, s.number);
-                            if s.is_new {
-                                let mut st = state.borrow_mut();
-                                for op in &mut st.request.storage.operations {
-                                    if op.kind == PartitionOpKind::Create
-                                        && op.partition_path == old_path
-                                    {
-                                        op.partition_number = s.number;
-                                        op.partition_path = s.partition_path.clone();
-                                    }
+                            let mut st = state.borrow_mut();
+                            for op in &mut st.request.storage.operations {
+                                if op.partition_path == old_path {
+                                    op.partition_number = s.number;
+                                    op.partition_path = s.partition_path.clone();
                                 }
                             }
                         }
@@ -4258,10 +4390,12 @@ impl PartitionPage {
         imp.refresh_efi_row.set_visible(is_uefi);
         let el_disks = imp.eligible_disks.borrow();
 
-        if let Some(d) = el_disks.get(imp.disk_row.selected() as usize) {
-            st.request.storage.target_disk = d.path.clone();
-        } else {
-            st.request.storage.target_disk.clear();
+        if st.request.storage.mode == PartitionMode::Erase {
+            if let Some(d) = el_disks.get(imp.disk_row.selected() as usize) {
+                st.request.storage.target_disk = d.path.clone();
+            } else {
+                st.request.storage.target_disk.clear();
+            }
         }
 
         st.request.storage.filesystem = if imp.fs_row.selected() == 1 {
@@ -4408,6 +4542,12 @@ impl PartitionPage {
             PartitionMode::Refresh => {
                 st.request.storage.refresh_root_partition =
                     self.chosen_refresh_part(&imp.refresh_root_row);
+                st.request.storage.target_disk =
+                    if st.request.storage.refresh_root_partition.is_empty() {
+                        String::new()
+                    } else {
+                        parent_disk_path(&st.request.storage.refresh_root_partition)
+                    };
                 st.request.storage.refresh_efi_partition =
                     self.chosen_refresh_part(&imp.refresh_efi_row);
                 st.request.storage.refresh_home_partition =
@@ -4652,6 +4792,7 @@ impl PartitionPage {
                     });
 
                     st.request.storage.operations = ops;
+                    st.request.storage.target_disk = opt.disk.path.clone();
                     st.request.storage.alongside = Some(AlongsideConfig {
                         disk_path: opt.disk.path.clone(),
                         shrink_partition: opt
@@ -4671,11 +4812,16 @@ impl PartitionPage {
                         new_root_start_mib: new_start,
                         new_root_size_mib: create_size,
                         new_root_number: opt.new_root_number,
-                        efi_partition: opt.efi_partition.clone(),
+                        efi_partition: if is_uefi {
+                            opt.efi_partition.clone()
+                        } else {
+                            String::new()
+                        },
                         filesystem: fs_al,
                     });
                     st.request.storage.filesystem = fs_al;
                 } else {
+                    st.request.storage.target_disk.clear();
                     st.request.storage.alongside = None;
                     st.request.storage.operations.clear();
                 }
@@ -4740,6 +4886,11 @@ impl PartitionPage {
                 };
                 imp.manual_check_row.set_subtitle(&checklist);
 
+                st.request.storage.target_disk = if manual.root_partition.is_empty() {
+                    String::new()
+                } else {
+                    parent_disk_path(&manual.root_partition)
+                };
                 st.request.storage.filesystem = manual.root_filesystem;
                 st.request.storage.manual = Some(manual);
             }
@@ -4779,9 +4930,17 @@ impl PartitionPage {
                     .find(|d| d.path == sp.target_disk)
                     .map(|d| d.size_bytes / (1024 * 1024))
                     .unwrap_or(0);
+                let boot_mib = if sp.encrypt
+                    && st.request.parch.bootloader == BootloaderBackend::Refind
+                    && target_uefi
+                {
+                    1024
+                } else {
+                    0
+                };
                 if sp.erase_separate_home {
                     let root_req = sp.erase_root_size_mib.max(12_288);
-                    let min_req = efi_mib + phys_swap_mib + root_req + 4096;
+                    let min_req = efi_mib + boot_mib + phys_swap_mib + root_req + 4096;
                     if disk_mib > 0 && disk_mib < min_req {
                         return Err(format!(
                             "Disk {} ({}) is too small for a {} Root + separate /home partition layout (needs at least {}).",
@@ -4792,13 +4951,25 @@ impl PartitionPage {
                         ));
                     }
                 } else if sp.swap_mode.is_partition() {
-                    let min_req = efi_mib + phys_swap_mib + 8192;
+                    let min_req = efi_mib + boot_mib + phys_swap_mib + 8192;
                     if disk_mib > 0 && disk_mib < min_req {
                         return Err(format!(
                             "Disk {} ({}) is too small for a {} swap partition plus root installation (needs at least {}).",
                             sp.target_disk,
                             format_mib(disk_mib),
                             format_mib(phys_swap_mib),
+                            format_mib(min_req)
+                        ));
+                    }
+                } else {
+                    let min_sys_mib = (get_f64(&st.cfg, "partition", "min_disk_gib", 15.0) * 1024.0)
+                        .round() as u64;
+                    let min_req = (efi_mib + boot_mib + 6144).max(min_sys_mib);
+                    if disk_mib > 0 && disk_mib < min_req {
+                        return Err(format!(
+                            "Disk {} ({}) is too small for installation (needs at least {}).",
+                            sp.target_disk,
+                            format_mib(disk_mib),
                             format_mib(min_req)
                         ));
                     }
@@ -4829,6 +5000,23 @@ impl PartitionPage {
                     if opt.hibernated {
                         return Err("Selected Windows NTFS partition is hibernated or uses Fast Startup. Boot into Windows and shut down fully (shutdown /s /t 0) before shrinking it.".into());
                     }
+                    if !target_uefi
+                        && (st.request.parch.bootloader == BootloaderBackend::Grub
+                            || !st.probe.is_uefi)
+                        && opt.disk.partition_table.eq_ignore_ascii_case("gpt")
+                    {
+                        let has_bg = opt.disk.partitions.iter().any(|p| {
+                            p.part_type
+                                .eq_ignore_ascii_case("21686148-6449-6e6f-744e-656564454649")
+                                || p.flags.iter().any(|f| f == "bios_grub")
+                        });
+                        if !has_bg {
+                            return Err(format!(
+                                "Legacy BIOS GRUB on GPT disk {} requires a small partition with the 'bios_grub' flag. Switch to Manual mode to create one.",
+                                opt.disk.path
+                            ));
+                        }
+                    }
                 }
             }
             PartitionMode::Refresh => {
@@ -4849,8 +5037,58 @@ impl PartitionPage {
                         sp.refresh_root_partition
                     ));
                 }
-                if target_uefi && sp.refresh_efi_partition.is_empty() {
-                    return Err("UEFI Refresh mode requires selecting the existing EFI System Partition (/boot/efi).".into());
+                if !matches!(root_fs.as_str(), "btrfs" | "ext4" | "ext3" | "ext2") {
+                    return Err(format!(
+                        "Partition {} uses '{}' and cannot be refreshed as Linux Root (select a Btrfs or ext4/3/2 Linux root partition).",
+                        sp.refresh_root_partition,
+                        if root_fs.is_empty() { "unformatted" } else { &root_fs }
+                    ));
+                }
+                if !sp.refresh_home_partition.is_empty()
+                    && sp.refresh_home_partition == sp.refresh_root_partition
+                {
+                    return Err(
+                        "Separate /home partition cannot be the same as the Root (/) partition."
+                            .into(),
+                    );
+                }
+                if target_uefi {
+                    if sp.refresh_efi_partition.is_empty() {
+                        return Err("UEFI Refresh mode requires selecting the existing EFI System Partition (/boot/efi).".into());
+                    }
+                    let efi_fs = st
+                        .probe
+                        .disks
+                        .iter()
+                        .flat_map(|d| d.partitions.iter())
+                        .find(|p| p.path == sp.refresh_efi_partition)
+                        .map(|p| p.fs_type.to_lowercase())
+                        .unwrap_or_default();
+                    if !matches!(efi_fs.as_str(), "fat32" | "vfat") {
+                        return Err(format!(
+                            "Selected EFI partition {} must use FAT32 (currently '{}').",
+                            sp.refresh_efi_partition, efi_fs
+                        ));
+                    }
+                } else if (st.request.parch.bootloader == BootloaderBackend::Grub
+                    || !st.probe.is_uefi)
+                    && !sp.target_disk.is_empty()
+                {
+                    if let Some(d) = st.probe.disks.iter().find(|d| d.path == sp.target_disk) {
+                        if d.partition_table.eq_ignore_ascii_case("gpt") {
+                            let has_bg = d.partitions.iter().any(|p| {
+                                p.part_type
+                                    .eq_ignore_ascii_case("21686148-6449-6e6f-744e-656564454649")
+                                    || p.flags.iter().any(|f| f == "bios_grub")
+                            });
+                            if !has_bg {
+                                return Err(format!(
+                                    "Legacy BIOS GRUB on GPT disk {} requires a 'bios_grub' partition. Create one in Manual mode.",
+                                    d.path
+                                ));
+                            }
+                        }
+                    }
                 }
                 let imp = self.imp();
                 if sp.refresh_home_partition.is_empty() {
@@ -4936,6 +5174,35 @@ impl PartitionPage {
                                 s.partition_path, s.filesystem
                             ));
                         }
+                        if s.mountpoint == "/" && !matches!(fs_l.as_str(), "btrfs" | "ext4") {
+                            return Err(format!(
+                                "Root partition {} must use Btrfs or ext4 filesystem (currently '{}').",
+                                s.partition_path, s.filesystem
+                            ));
+                        }
+                        if s.mountpoint == "/boot"
+                            && !matches!(fs_l.as_str(), "ext4" | "ext3" | "ext2" | "btrfs")
+                        {
+                            return Err(format!(
+                                "Boot partition {} must use ext4 or Btrfs filesystem (currently '{}').",
+                                s.partition_path, s.filesystem
+                            ));
+                        }
+                        if s.mountpoint == "/home"
+                            && !matches!(fs_l.as_str(), "ext4" | "ext3" | "ext2" | "btrfs" | "xfs")
+                        {
+                            return Err(format!(
+                                "Home partition {} must use a Linux filesystem (currently '{}').",
+                                s.partition_path, s.filesystem
+                            ));
+                        }
+                        if s.mountpoint == "swap" && !matches!(fs_l.as_str(), "linux-swap" | "swap")
+                        {
+                            return Err(format!(
+                                "Swap partition {} must use linux-swap filesystem (currently '{}').",
+                                s.partition_path, s.filesystem
+                            ));
+                        }
                         if s.format_pending || s.is_new {
                             continue;
                         }
@@ -4946,7 +5213,7 @@ impl PartitionPage {
                             ));
                         }
                         if s.mountpoint == "/"
-                            && !matches!(fs_l.as_str(), "btrfs" | "ext4" | "ext3" | "ext2" | "xfs")
+                            && !matches!(fs_l.as_str(), "btrfs" | "ext4" | "ext3" | "ext2")
                         {
                             return Err(format!(
                                 "Root partition {} has filesystem '{}' which cannot be mounted as Linux '/' without formatting. Enable 'Format Partition' in Edit.",
@@ -4978,21 +5245,9 @@ impl PartitionPage {
                                     .iter()
                                     .any(|s| !s.is_free && s.flags.iter().any(|f| f == "bios_grub"))
                             });
-                        let has_bios_grub_probe = st
-                            .probe
-                            .disks
-                            .iter()
-                            .find(|d| d.path == root_disk)
-                            .is_some_and(|d| {
-                                d.partitions.iter().any(|p| {
-                                    p.part_type.eq_ignore_ascii_case(
-                                        "21686148-6449-6e6f-744e-656564454649",
-                                    ) || p.flags.iter().any(|f| f == "bios_grub")
-                                })
-                            });
-                        if !has_bios_grub_slot && !has_bios_grub_probe {
+                        if !has_bios_grub_slot {
                             return Err(format!(
-                                "Legacy BIOS GRUB on GPT disk {root_disk} requires a small (e.g. 32 MiB) unformatted partition with the 'bios_grub' flag. Create one in Manual mode, or switch GRUB Boot Mode to UEFI / use an MBR (DOS) partition table."
+                                "Legacy BIOS GRUB on GPT disk {root_disk} requires a small (e.g. 32 MiB) unformatted partition with the 'bios_grub' flag. Create one in Manual mode, or use an MBR (DOS) partition table."
                             ));
                         }
                     }

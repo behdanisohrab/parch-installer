@@ -71,10 +71,11 @@ pub fn extract_rootfs(cfg: &Value, ctx: &MountContext) -> Result<()> {
     }
 
     let stage = Path::new("/run/parch-rootfs-mount");
+    let stage_s = stage.to_string_lossy().to_string();
     if !ctx.dry_run {
+        let _ = ctx.run("umount", &[&stage_s], None, false);
         fs::create_dir_all(stage)?;
     }
-    let stage_s = stage.to_string_lossy().to_string();
     let src_s = src.to_string_lossy().to_string();
     ctx.run("mount", &["-o", "ro,loop", &src_s, &stage_s], None, true)?;
 
@@ -157,10 +158,17 @@ pub fn copy_kernel_images(cfg: &Value, ctx: &MountContext) -> Result<()> {
 
     if !copied {
         if let Ok(rd) = fs::read_dir("/usr/lib/modules") {
-            for entry in rd.flatten() {
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
                 let vmlinuz = entry.path().join("vmlinuz");
                 if vmlinuz.is_file() {
-                    let dst = target_boot.join("vmlinuz-linux");
+                    let pkgbase = fs::read_to_string(entry.path().join("pkgbase"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "linux".to_string());
+                    let dst = target_boot.join(format!("vmlinuz-{pkgbase}"));
                     ctx.log(&format!(
                         "Copying module kernel {} -> {}",
                         vmlinuz.display(),
@@ -170,7 +178,6 @@ pub fn copy_kernel_images(cfg: &Value, ctx: &MountContext) -> Result<()> {
                         fs::copy(&vmlinuz, &dst)?;
                     }
                     copied = true;
-                    break;
                 }
             }
         }

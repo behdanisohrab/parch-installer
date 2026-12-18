@@ -185,7 +185,7 @@ impl WelcomePage {
             imp.specs_box.append(&lbl);
         }
 
-        let source_policy = get_str(cfg, "nvidia", "source", "auto");
+        let source_policy = get_str(cfg, "nvidia", "source", "auto").to_lowercase();
         let gpu_summary = match probe.nvidia_support {
             NvidiaSupport::None => crate::tr("gpu-none"),
             NvidiaSupport::LegacyDropped => crate::tr("gpu-legacy"),
@@ -222,9 +222,9 @@ impl WelcomePage {
 
         for chk in &probe.checks {
             let (icon_name, css_cls, tag_key) = match chk.status {
-                CheckStatus::Pass => ("emblem-ok-symbolic", "status-pass", "status-ok"),
-                CheckStatus::Warn => ("dialog-warning-symbolic", "status-warn", "status-warn"),
-                CheckStatus::Fail => ("dialog-error-symbolic", "status-fail", "status-fail"),
+                CheckStatus::Pass => ("object-select-symbolic", "status-pass", "status-ok"),
+                CheckStatus::Warn => ("emblem-important-symbolic", "status-warn", "status-warn"),
+                CheckStatus::Fail => ("process-stop-symbolic", "status-fail", "status-fail"),
             };
             let tag_text = crate::tr(tag_key);
             let title_key = format!("check-title-{}", chk.key);

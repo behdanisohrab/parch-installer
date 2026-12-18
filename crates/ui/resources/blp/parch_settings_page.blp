@@ -66,24 +66,18 @@ template $ParchSettingsPage : Adw.Bin {
 
             [prefix]
             Image {
-              icon-name: "video-display-symbolic";
+              icon-name: "computer-symbolic";
             }
           }
         }
 
         Adw.PreferencesGroup bootloader_group {
           title: "Bootloader";
-          description: "rEFInd is the default bootloader on UEFI systems; GRUB is also available (automatic on Legacy BIOS).";
+          description: "rEFInd is the default bootloader on UEFI systems; GRUB installs in UEFI mode on UEFI systems and Legacy BIOS mode on BIOS systems.";
           visible: false;
 
           Adw.ComboRow bootloader_row {
             title: "Bootloader Backend";
-          }
-
-          Adw.ComboRow grub_mode_row {
-            title: "GRUB Boot Mode";
-            subtitle: "Choose UEFI (x86_64-efi) or Legacy BIOS (i386-pc) target firmware.";
-            visible: false;
           }
         }
 

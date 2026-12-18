@@ -118,7 +118,7 @@ impl SummaryPage {
         self.add_row(
             &tr("summary-row-source"),
             &mode_desc,
-            "network-transmit-receive-symbolic",
+            "preferences-system-network-symbolic",
         );
 
         self.add_row(
@@ -248,15 +248,15 @@ impl SummaryPage {
             "avatar-default-symbolic",
         );
 
-        let nv_policy = get_str(&st.cfg, "nvidia", "source", "auto");
+        let nv_policy = get_str(&st.cfg, "nvidia", "source", "auto").to_lowercase();
         let nv_desc = match st.probe.nvidia_support {
             NvidiaSupport::None => tr("summary-gpu-none"),
             NvidiaSupport::LegacyDropped => tr("summary-gpu-legacy"),
             NvidiaSupport::SupportedOpen => {
-                if is_online && nv_policy == "auto" {
-                    tr("summary-gpu-online")
-                } else if nv_policy == "nouveau" {
+                if nv_policy == "nouveau" || nv_policy == "none" {
                     tr("summary-gpu-policy")
+                } else if is_online && matches!(nv_policy.as_str(), "auto" | "open") {
+                    tr("summary-gpu-online")
                 } else if !st.probe.internet_connected {
                     tr("summary-gpu-offline")
                 } else {
@@ -264,7 +264,7 @@ impl SummaryPage {
                 }
             }
         };
-        self.add_row(&tr("summary-row-gpu"), &nv_desc, "video-display-symbolic");
+        self.add_row(&tr("summary-row-gpu"), &nv_desc, "computer-symbolic");
 
         let bl_name = match st.request.parch.bootloader {
             parch_installer_core::model::BootloaderBackend::Refind if st.probe.is_uefi => {
@@ -335,7 +335,7 @@ impl SummaryPage {
                     self.add_row(
                         &tr_args("summary-addon", &[("title", &spec.step_title)]),
                         &details,
-                        "application-x-addon-symbolic",
+                        "system-run-symbolic",
                     );
                 }
             } else if let Some(loaded) = scripts.get(pid) {
@@ -344,7 +344,7 @@ impl SummaryPage {
                 self.add_row(
                     &tr_args("summary-plugin", &[("title", &loaded.manifest.step_title)]),
                     &summary_vals.join(" | "),
-                    "application-x-addon-symbolic",
+                    "system-run-symbolic",
                 );
             }
         }
@@ -849,7 +849,8 @@ impl FinishedPage {
         *imp.latest_error.borrow_mut() = format!("{t}\n\n{d}\n\n--- Log ---\n{full_log}");
 
         if ok {
-            imp.status_page.set_icon_name(Some("emblem-ok-symbolic"));
+            imp.status_page
+                .set_icon_name(Some("object-select-symbolic"));
             imp.status_page.set_title(&t);
             imp.status_page.set_description(Some(&d));
             imp.save_log_btn.set_visible(false);
@@ -857,7 +858,7 @@ impl FinishedPage {
             imp.reboot_btn.set_visible(true);
             announce_text(&*imp.status_page, &t, true);
         } else {
-            imp.status_page.set_icon_name(Some("dialog-error-symbolic"));
+            imp.status_page.set_icon_name(Some("process-stop-symbolic"));
             imp.status_page.set_title(&t);
             imp.status_page.set_description(Some(&d));
             imp.save_log_btn.set_visible(true);

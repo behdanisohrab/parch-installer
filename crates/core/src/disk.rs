@@ -21,11 +21,38 @@ pub fn partition_path(disk_path: &str, number: u32) -> String {
     }
 }
 
+fn resolve_dm_backing_partition(dm_path: &str) -> String {
+    let mut current = PathBuf::from(dm_path);
+    for _ in 0..8 {
+        let Some(name) = current.file_name().and_then(|n| n.to_str()) else {
+            break;
+        };
+        if !name.starts_with("dm-") {
+            return current.to_string_lossy().to_string();
+        }
+        let slaves_dir = Path::new("/sys/class/block").join(name).join("slaves");
+        let next = fs::read_dir(&slaves_dir)
+            .ok()
+            .and_then(|mut rd| rd.find_map(|e| e.ok()))
+            .map(|e| PathBuf::from("/dev").join(e.file_name()));
+        match next {
+            Some(p) => current = p,
+            None => break,
+        }
+    }
+    dm_path.to_string()
+}
+
 pub fn parent_disk_path(part_path: &str) -> String {
     let resolved = if part_path.starts_with("/dev/") {
-        fs::canonicalize(part_path)
+        let can = fs::canonicalize(part_path)
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| part_path.to_string())
+            .unwrap_or_else(|_| part_path.to_string());
+        if can.starts_with("/dev/dm-") {
+            resolve_dm_backing_partition(&can)
+        } else {
+            can
+        }
     } else {
         part_path.to_string()
     };
@@ -616,20 +643,76 @@ pub fn effective_swap_mib(swap_mode: SwapMode, swap_size_mib: u64, total_ram_byt
     }
 }
 
+fn ensure_clean_temp_mount(ctx: &MountContext, mountpoint: &Path) -> Result<()> {
+    if !ctx.dry_run {
+        let mp_s = mountpoint.to_string_lossy().to_string();
+        let _ = ctx.run("umount", &[&mp_s], None, false);
+        fs::create_dir_all(mountpoint)?;
+    }
+    Ok(())
+}
+
+fn delete_btrfs_subvolume_recursive(
+    ctx: &MountContext,
+    top_mount: &Path,
+    sub_rel: &str,
+) -> Result<()> {
+    let rel_clean = sub_rel.trim_start_matches('/');
+    let sub_root = top_mount.join(rel_clean);
+    if ctx.dry_run {
+        let cs = sub_root.to_string_lossy().to_string();
+        ctx.run("btrfs", &["subvolume", "delete", &cs], None, true)?;
+        return Ok(());
+    }
+    if !sub_root.exists() {
+        return Ok(());
+    }
+
+    // Delete nested child subvolumes (e.g. systemd /var/lib/machines, /var/lib/portables, snapshots)
+    // deepest-first before deleting the parent subvolume.
+    let top_s = top_mount.to_string_lossy().to_string();
+    if let Ok(out) = ctx.run("btrfs", &["subvolume", "list", "-o", &top_s], None, false) {
+        let prefix = format!("{rel_clean}/");
+        let mut children: Vec<String> = out
+            .stdout
+            .lines()
+            .filter_map(|line| line.split(" path ").nth(1))
+            .map(str::trim)
+            .filter(|p| p.starts_with(&prefix))
+            .map(str::to_string)
+            .collect();
+        // Sort deepest path first
+        children.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+        for child_rel in children {
+            let child_path = top_mount.join(&child_rel).to_string_lossy().to_string();
+            let _ = ctx.run("btrfs", &["subvolume", "delete", &child_path], None, false);
+        }
+    }
+
+    let cs = sub_root.to_string_lossy().to_string();
+    ctx.run("btrfs", &["subvolume", "delete", &cs], None, true)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wipe_and_partition_disk(
     ctx: &MountContext,
     disk_path: &str,
     probe: &SystemProbe,
     efi_size_mib: Option<u64>,
+    boot_size_mib: Option<u64>,
     swap_part_mib: Option<u64>,
     root_for_sep_home_mib: Option<u64>,
     ssd: bool,
-) -> Result<(String, String, String, String)> {
+) -> Result<(String, String, String, String, String)> {
     let efi_req = efi_size_mib.unwrap_or(0);
+    let boot_req = boot_size_mib.unwrap_or(0);
     let sw_req = swap_part_mib.unwrap_or(0);
     let min_req = match root_for_sep_home_mib {
-        Some(r_mib) => efi_req + sw_req + r_mib + 4096,
-        None if swap_part_mib.is_some() => efi_req + sw_req + 6144,
+        Some(r_mib) => efi_req + boot_req + sw_req + r_mib + 4096,
+        None if swap_part_mib.is_some() || boot_size_mib.is_some() => {
+            efi_req + boot_req + sw_req + 6144
+        }
         None => 0,
     };
     if min_req > 0 {
@@ -652,77 +735,92 @@ fn wipe_and_partition_disk(
         let _ = ctx.run("blkdiscard", &["-f", disk_path], None, false);
     }
 
-    let (script, efi_part, swap_part, root_part, home_part) = match (
-        efi_size_mib,
-        swap_part_mib,
-        root_for_sep_home_mib,
-    ) {
-        (Some(efi_mib), Some(sw_mib), Some(root_mib)) => (
+    let (script, efi_part, boot_part, swap_part, root_part, home_part) = if let (
+        Some(efi_mib),
+        Some(boot_mib),
+    ) =
+        (efi_size_mib, boot_size_mib)
+    {
+        (
             format!(
-                "label: gpt\nsize={efi_mib}MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\nsize={sw_mib}MiB, type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F, name=\"ParchSwap\"\nsize={root_mib}MiB, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchLinux\"\ntype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchHome\"\n"
+                "label: gpt\nsize={efi_mib}MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\nsize={boot_mib}MiB, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchBoot\"\ntype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchLinux\"\n"
             ),
             partition_path(disk_path, 1),
             partition_path(disk_path, 2),
-            partition_path(disk_path, 3),
-            partition_path(disk_path, 4),
-        ),
-        (Some(efi_mib), None, Some(root_mib)) => (
-            format!(
-                "label: gpt\nsize={efi_mib}MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\nsize={root_mib}MiB, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchLinux\"\ntype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchHome\"\n"
-            ),
-            partition_path(disk_path, 1),
             String::new(),
-            partition_path(disk_path, 2),
-            partition_path(disk_path, 3),
-        ),
-        (None, Some(sw_mib), Some(root_mib)) => (
-            format!(
-                "label: dos\nsize={sw_mib}MiB, type=82\nsize={root_mib}MiB, type=83, bootable\ntype=83\n"
-            ),
-            String::new(),
-            partition_path(disk_path, 1),
-            partition_path(disk_path, 2),
-            partition_path(disk_path, 3),
-        ),
-        (None, None, Some(root_mib)) => (
-            format!("label: dos\nsize={root_mib}MiB, type=83, bootable\ntype=83\n"),
-            String::new(),
-            String::new(),
-            partition_path(disk_path, 1),
-            partition_path(disk_path, 2),
-        ),
-        (Some(efi_mib), Some(sw_mib), None) => (
-            format!(
-                "label: gpt\nsize={efi_mib}MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\nsize={sw_mib}MiB, type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F, name=\"ParchSwap\"\ntype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchLinux\"\n"
-            ),
-            partition_path(disk_path, 1),
-            partition_path(disk_path, 2),
             partition_path(disk_path, 3),
             String::new(),
-        ),
-        (Some(efi_mib), None, None) => (
-            format!(
-                "label: gpt\nsize={efi_mib}MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\ntype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchLinux\"\n"
+        )
+    } else {
+        let (s, efi, sw, root, home) = match (efi_size_mib, swap_part_mib, root_for_sep_home_mib) {
+            (Some(efi_mib), Some(sw_mib), Some(root_mib)) => (
+                format!(
+                    "label: gpt\nsize={efi_mib}MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\nsize={sw_mib}MiB, type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F, name=\"ParchSwap\"\nsize={root_mib}MiB, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchLinux\"\ntype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchHome\"\n"
+                ),
+                partition_path(disk_path, 1),
+                partition_path(disk_path, 2),
+                partition_path(disk_path, 3),
+                partition_path(disk_path, 4),
             ),
-            partition_path(disk_path, 1),
-            String::new(),
-            partition_path(disk_path, 2),
-            String::new(),
-        ),
-        (None, Some(sw_mib), None) => (
-            format!("label: dos\nsize={sw_mib}MiB, type=82\ntype=83, bootable\n"),
-            String::new(),
-            partition_path(disk_path, 1),
-            partition_path(disk_path, 2),
-            String::new(),
-        ),
-        (None, None, None) => (
-            "label: dos\ntype=83, bootable\n".to_string(),
-            String::new(),
-            String::new(),
-            partition_path(disk_path, 1),
-            String::new(),
-        ),
+            (Some(efi_mib), None, Some(root_mib)) => (
+                format!(
+                    "label: gpt\nsize={efi_mib}MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\nsize={root_mib}MiB, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchLinux\"\ntype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchHome\"\n"
+                ),
+                partition_path(disk_path, 1),
+                String::new(),
+                partition_path(disk_path, 2),
+                partition_path(disk_path, 3),
+            ),
+            (None, Some(sw_mib), Some(root_mib)) => (
+                format!(
+                    "label: dos\nsize={sw_mib}MiB, type=82\nsize={root_mib}MiB, type=83, bootable\ntype=83\n"
+                ),
+                String::new(),
+                partition_path(disk_path, 1),
+                partition_path(disk_path, 2),
+                partition_path(disk_path, 3),
+            ),
+            (None, None, Some(root_mib)) => (
+                format!("label: dos\nsize={root_mib}MiB, type=83, bootable\ntype=83\n"),
+                String::new(),
+                String::new(),
+                partition_path(disk_path, 1),
+                partition_path(disk_path, 2),
+            ),
+            (Some(efi_mib), Some(sw_mib), None) => (
+                format!(
+                    "label: gpt\nsize={efi_mib}MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\nsize={sw_mib}MiB, type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F, name=\"ParchSwap\"\ntype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchLinux\"\n"
+                ),
+                partition_path(disk_path, 1),
+                partition_path(disk_path, 2),
+                partition_path(disk_path, 3),
+                String::new(),
+            ),
+            (Some(efi_mib), None, None) => (
+                format!(
+                    "label: gpt\nsize={efi_mib}MiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\ntype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"ParchLinux\"\n"
+                ),
+                partition_path(disk_path, 1),
+                String::new(),
+                partition_path(disk_path, 2),
+                String::new(),
+            ),
+            (None, Some(sw_mib), None) => (
+                format!("label: dos\nsize={sw_mib}MiB, type=82\ntype=83, bootable\n"),
+                String::new(),
+                partition_path(disk_path, 1),
+                partition_path(disk_path, 2),
+                String::new(),
+            ),
+            (None, None, None) => (
+                "label: dos\ntype=83, bootable\n".to_string(),
+                String::new(),
+                String::new(),
+                partition_path(disk_path, 1),
+                String::new(),
+            ),
+        };
+        (s, efi, String::new(), sw, root, home)
     };
 
     ctx.run(
@@ -739,6 +837,17 @@ fn wipe_and_partition_disk(
             let _ = ctx.run("wipefs", &["-af", &efi_part], None, false);
         }
         ctx.run("mkfs.fat", &["-F32", "-n", "EFI", &efi_part], None, true)?;
+    }
+    if !boot_part.is_empty() {
+        if !ctx.dry_run {
+            let _ = ctx.run("wipefs", &["-af", &boot_part], None, false);
+        }
+        ctx.run(
+            "mkfs.ext4",
+            &["-F", "-L", "ParchBoot", &boot_part],
+            None,
+            true,
+        )?;
     }
     if !ctx.dry_run && !swap_part.is_empty() {
         let _ = ctx.run("wipefs", &["-af", &swap_part], None, false);
@@ -757,7 +866,7 @@ fn wipe_and_partition_disk(
             true,
         )?;
     }
-    Ok((efi_part, swap_part, root_part, home_part))
+    Ok((efi_part, boot_part, swap_part, root_part, home_part))
 }
 
 fn format_and_mount_root(
@@ -797,11 +906,14 @@ fn format_and_mount_root(
         subvols.retain(|(mp, _)| mp != "/home");
     }
     let top_mount = Path::new("/run/parch-btrfs-top");
-    if !ctx.dry_run {
-        fs::create_dir_all(top_mount)?;
-    }
+    ensure_clean_temp_mount(ctx, top_mount)?;
     let top_str = top_mount.to_string_lossy().to_string();
-    ctx.run("mount", &[root_dev, &top_str], None, true)?;
+    ctx.run(
+        "mount",
+        &["-o", "subvolid=5", root_dev, &top_str],
+        None,
+        true,
+    )?;
     for (_, sub) in &subvols {
         let sub_dir = top_mount.join(sub.trim_start_matches('/'));
         if ctx.dry_run || !sub_dir.exists() {
@@ -1034,11 +1146,14 @@ fn resize_filesystem(
         }
         "btrfs" => {
             let mnt = Path::new("/run/parch-btrfs-resize");
-            if !ctx.dry_run {
-                fs::create_dir_all(mnt)?;
-            }
+            ensure_clean_temp_mount(ctx, mnt)?;
             let mnt_s = mnt.to_string_lossy().to_string();
-            ctx.run("mount", &[part_path, &mnt_s], None, true)?;
+            ctx.run(
+                "mount",
+                &["-o", "subvolid=5", part_path, &mnt_s],
+                None,
+                true,
+            )?;
             let target_sz = if grow {
                 "max".to_string()
             } else {
@@ -1064,9 +1179,22 @@ fn resize_filesystem(
                 ctx.run("ntfsresize", &["-f", "-s", &sz, part_path], None, true)?;
             }
         }
-        "fat32" | "vfat" if which_exists("fatresize") => {
-            let sz = format!("{new_size_mib}MiB");
-            ctx.run("fatresize", &["-s", &sz, part_path], None, true)?;
+        "fat32" | "vfat" => {
+            if which_exists("fatresize") {
+                let sz = format!("{new_size_mib}MiB");
+                ctx.run("fatresize", &["-s", &sz, part_path], None, true)?;
+            } else if !ctx.dry_run {
+                bail!(
+                    "Cannot resize FAT32 partition {part_path}: 'fatresize' tool is not installed."
+                );
+            } else {
+                ctx.log(&format!(
+                    "[dry-run] Would run fatresize on {part_path} ({new_size_mib}MiB)"
+                ));
+            }
+        }
+        "xfs" if !grow => {
+            bail!("Shrinking XFS filesystems is not supported ({part_path}).");
         }
         _ => {}
     }
@@ -1188,6 +1316,9 @@ pub fn apply_partition_operations(
                     )?;
                     let _ = ctx.run("partprobe", &[&op.disk_path], None, false);
                     let _ = ctx.run("udevadm", &["settle"], None, false);
+                    if matches!(op.filesystem.to_lowercase().trim(), "linux-swap" | "swap") {
+                        ctx.run("mkswap", &[&op.partition_path], None, true)?;
+                    }
                 }
 
                 // Relocate partition start + data safely with sfdisk --move-data when start changed.
@@ -1215,7 +1346,9 @@ pub fn apply_partition_operations(
                     )?;
                     let _ = ctx.run("partprobe", &[&op.disk_path], None, false);
                     let _ = ctx.run("udevadm", &["settle"], None, false);
-                    if !op.filesystem.is_empty() {
+                    if matches!(op.filesystem.to_lowercase().trim(), "linux-swap" | "swap") {
+                        ctx.run("mkswap", &[&op.partition_path], None, true)?;
+                    } else if !op.filesystem.is_empty() {
                         resize_filesystem(
                             ctx,
                             &op.partition_path,
@@ -1377,6 +1510,11 @@ pub fn prepare_storage(
 
             // When encrypted + (swap partition or separate /home): place LVs inside one LUKS2 container
             // so a single passphrase unlocks swap, root, and /home cleanly on boot.
+            // rEFInd on UEFI cannot decrypt LUKS2 at boot, so reserve an unencrypted /boot partition.
+            let need_unencrypted_boot = plan.encrypt
+                && request.parch.bootloader == crate::model::BootloaderBackend::Refind
+                && target_uefi;
+            let boot_size_mib = need_unencrypted_boot.then_some(1024);
             let need_lvm = plan.encrypt && (want_swap_part || want_sep_home);
             let physical_swap_mib = if want_swap_part && !plan.encrypt {
                 Some(swap_part_mib)
@@ -1391,7 +1529,9 @@ pub fn prepare_storage(
             if need_lvm {
                 let disk_mib = probe_disk_size_mib(&plan.target_disk, probe);
                 let sw_req = if want_swap_part { swap_part_mib } else { 0 };
+                let boot_req = boot_size_mib.unwrap_or(0);
                 let min_req = (if target_uefi { efi_size_mib } else { 0 })
+                    + boot_req
                     + sw_req
                     + if want_sep_home {
                         sep_root_mib + 4096
@@ -1414,17 +1554,22 @@ pub fn prepare_storage(
                 }
             }
 
-            let (efi_part, swap_part, raw_root, phys_home_part) = wipe_and_partition_disk(
-                ctx,
-                &plan.target_disk,
-                probe,
-                target_uefi.then_some(efi_size_mib),
-                physical_swap_mib,
-                physical_root_for_home,
-                ssd,
-            )?;
+            let (efi_part, boot_part, swap_part, raw_root, phys_home_part) =
+                wipe_and_partition_disk(
+                    ctx,
+                    &plan.target_disk,
+                    probe,
+                    target_uefi.then_some(efi_size_mib),
+                    boot_size_mib,
+                    physical_swap_mib,
+                    physical_root_for_home,
+                    ssd,
+                )?;
 
             let mut root_dev = raw_root.clone();
+            if !boot_part.is_empty() {
+                prepared.boot_partition = boot_part;
+            }
             if !phys_home_part.is_empty() {
                 prepared.home_partition = phys_home_part;
             }
@@ -1445,16 +1590,18 @@ pub fn prepare_storage(
                         "luksFormat",
                         "--type",
                         "luks2",
+                        "--pbkdf",
+                        "pbkdf2",
                         "--batch-mode",
+                        "--key-file=-",
                         &raw_root,
-                        "-",
                     ],
                     Some(&plan.luks_passphrase),
                     true,
                 )?;
                 ctx.run(
                     "cryptsetup",
-                    &["open", &raw_root, mapper, "-"],
+                    &["open", "--key-file=-", &raw_root, mapper],
                     Some(&plan.luks_passphrase),
                     true,
                 )?;
@@ -1673,10 +1820,8 @@ pub fn prepare_storage(
 
                 let src_mnt = Path::new("/run/parch-refresh-home-src");
                 let dst_mnt = Path::new("/run/parch-refresh-home-dst");
-                if !ctx.dry_run {
-                    fs::create_dir_all(src_mnt)?;
-                    fs::create_dir_all(dst_mnt)?;
-                }
+                ensure_clean_temp_mount(ctx, src_mnt)?;
+                ensure_clean_temp_mount(ctx, dst_mnt)?;
                 let src_mnt_s = src_mnt.to_string_lossy().to_string();
                 let dst_mnt_s = dst_mnt.to_string_lossy().to_string();
                 let src_opts = if effective_fs == FilesystemType::Btrfs {
@@ -1746,38 +1891,42 @@ pub fn prepare_storage(
                 prepared.home_partition = hm.new_home_partition.clone();
             }
 
+            teardown_block_device(ctx, &plan.refresh_root_partition);
             let has_sep_home = !prepared.home_partition.is_empty();
             if effective_fs == FilesystemType::Btrfs {
                 let top = Path::new("/run/parch-btrfs-refresh");
-                if !ctx.dry_run {
-                    fs::create_dir_all(top)?;
-                }
+                ensure_clean_temp_mount(ctx, top)?;
                 let top_s = top.to_string_lossy().to_string();
-                ctx.run("mount", &[&plan.refresh_root_partition, &top_s], None, true)?;
+                ctx.run(
+                    "mount",
+                    &["-o", "subvolid=5", &plan.refresh_root_partition, &top_s],
+                    None,
+                    true,
+                )?;
                 let mut to_delete = vec!["/@", "/@cache", "/@log", "/@swap"];
                 if plan.refresh_home_migration.is_some() {
                     // Safe to reclaim old @home on Btrfs only after rsync to the new /home partition succeeded.
                     to_delete.push("/@home");
                 }
-                for sub_del in to_delete {
-                    let cand = top.join(sub_del.trim_start_matches('/'));
-                    if ctx.dry_run || cand.exists() {
-                        let cs = cand.to_string_lossy().to_string();
-                        let _ = ctx.run("btrfs", &["subvolume", "delete", &cs], None, false);
+                let refresh_prep: Result<()> = (|| {
+                    for sub_del in to_delete {
+                        delete_btrfs_subvolume_recursive(ctx, top, sub_del)?;
                     }
-                }
-                let mut subvols = configured_btrfs_subvolumes(cfg, plan.swap_mode);
-                if has_sep_home {
-                    subvols.retain(|(mp, _)| mp != "/home");
-                }
-                for (_, sub) in &subvols {
-                    let tgt = top.join(sub.trim_start_matches('/'));
-                    if ctx.dry_run || !tgt.exists() {
-                        let ts = tgt.to_string_lossy().to_string();
-                        let _ = ctx.run("btrfs", &["subvolume", "create", &ts], None, true);
+                    let mut subvols = configured_btrfs_subvolumes(cfg, plan.swap_mode);
+                    if has_sep_home {
+                        subvols.retain(|(mp, _)| mp != "/home");
                     }
-                }
+                    for (_, sub) in &subvols {
+                        let tgt = top.join(sub.trim_start_matches('/'));
+                        if ctx.dry_run || !tgt.exists() {
+                            let ts = tgt.to_string_lossy().to_string();
+                            ctx.run("btrfs", &["subvolume", "create", &ts], None, true)?;
+                        }
+                    }
+                    Ok(())
+                })();
                 let _ = ctx.run("umount", &[&top_s], None, false);
+                refresh_prep?;
 
                 prepared.btrfs_subvolumes = format_and_mount_root(
                     ctx,
@@ -1890,6 +2039,10 @@ pub fn prepare_storage(
                 && manual.format_home
                 && !formatted.contains(&manual.home_partition)
             {
+                teardown_block_device(ctx, &manual.home_partition);
+                if !ctx.dry_run {
+                    let _ = ctx.run("wipefs", &["-af", &manual.home_partition], None, false);
+                }
                 ctx.run(
                     "mkfs.ext4",
                     &["-F", "-L", "ParchHome", &manual.home_partition],
@@ -1899,11 +2052,27 @@ pub fn prepare_storage(
             }
 
             if !manual.swap_partition.is_empty() {
-                if !formatted.contains(&manual.swap_partition) {
-                    let _ = ctx.run("mkswap", &[&manual.swap_partition], None, false);
+                teardown_block_device(ctx, &manual.swap_partition);
+                let already_swap = !ctx.dry_run
+                    && ctx
+                        .run(
+                            "blkid",
+                            &["-o", "value", "-s", "TYPE", &manual.swap_partition],
+                            None,
+                            false,
+                        )
+                        .is_ok_and(|o| o.stdout.trim() == "swap");
+                if !formatted.contains(&manual.swap_partition) && !already_swap {
+                    if !ctx.dry_run {
+                        let _ = ctx.run("wipefs", &["-af", &manual.swap_partition], None, false);
+                    }
+                    ctx.run("mkswap", &[&manual.swap_partition], None, true)?;
                 }
                 let _ = ctx.run("swapon", &[&manual.swap_partition], None, false);
                 ctx.track_swap(&manual.swap_partition);
+                if plan.swap_mode.is_hibernate() {
+                    prepared.resume_uuid = blkid_uuid(&manual.swap_partition, ctx.dry_run);
+                }
             }
         }
     }
@@ -2015,4 +2184,17 @@ pub fn write_fstab(prepared: &PreparedTarget, ctx: &MountContext) -> Result<()> 
     fs::create_dir_all(&etc_dir)?;
     fs::write(etc_dir.join("fstab"), content)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parent_disk_path;
+
+    #[test]
+    fn parent_disk_path_handles_standard_and_nvme_partitions() {
+        assert_eq!(parent_disk_path("/dev/sda1"), "/dev/sda");
+        assert_eq!(parent_disk_path("/dev/nvme0n1p2"), "/dev/nvme0n1");
+        assert_eq!(parent_disk_path("/dev/mmcblk0p3"), "/dev/mmcblk0");
+        assert_eq!(parent_disk_path("/dev/vda10"), "/dev/vda");
+    }
 }

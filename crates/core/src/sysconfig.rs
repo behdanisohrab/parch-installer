@@ -352,10 +352,34 @@ fn any_target_path_exists(ctx: &MountContext, rel_paths: &[&str]) -> bool {
         .any(|rel| ctx.target_root.join(rel.trim_start_matches('/')).exists())
 }
 
+fn detect_sddm_default_session(ctx: &MountContext) -> Option<String> {
+    if ctx.dry_run {
+        return None;
+    }
+    for dir in ["usr/share/wayland-sessions", "usr/share/xsessions"] {
+        let p = ctx.target_root.join(dir);
+        if let Ok(rd) = fs::read_dir(&p) {
+            let mut entries: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    (name.ends_with(".desktop") && !name.contains("failsafe")).then_some(name)
+                })
+                .collect();
+            entries.sort();
+            if let Some(first) = entries.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+    None
+}
+
 fn configure_autologin_ini_dropin(
     ctx: &MountContext,
     dropin_rel: &str,
     main_conf_rel: &str,
+    extra_dropin_dir: Option<&str>,
     default_session: Option<&str>,
     username: Option<&str>,
 ) -> Result<()> {
@@ -368,15 +392,23 @@ fn configure_autologin_ini_dropin(
         } else {
             String::new()
         };
-        let content = if existing.is_empty() {
+        let has_session = existing.lines().any(|l| {
+            let t = l.trim();
+            !t.starts_with('#')
+                && !t.starts_with(';')
+                && t.split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("Session") && !v.trim().is_empty()
+                })
+        });
+        let content = if !has_session {
             if let Some(sess) = default_session {
                 upsert_ini_section_keys(
-                    "",
+                    &existing,
                     "[Autologin]",
                     &[("User", Some(uname)), ("Session", Some(sess))],
                 )
             } else {
-                upsert_ini_section_keys("", "[Autologin]", &[("User", Some(uname))])
+                upsert_ini_section_keys(&existing, "[Autologin]", &[("User", Some(uname))])
             }
         } else {
             upsert_ini_section_keys(&existing, "[Autologin]", &[("User", Some(uname))])
@@ -416,6 +448,37 @@ fn configure_autologin_ini_dropin(
             }
         } else {
             remove_target_rel(dropin_rel, ctx);
+        }
+
+        if let Some(dir_rel) = extra_dropin_dir {
+            let dir_path = ctx.target_root.join(dir_rel);
+            if !ctx.dry_run && dir_path.is_dir() {
+                if let Ok(rd) = fs::read_dir(&dir_path) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("conf") {
+                            if let Ok(raw) = fs::read_to_string(&p) {
+                                if raw
+                                    .lines()
+                                    .any(|l| l.trim().eq_ignore_ascii_case("[Autologin]"))
+                                {
+                                    let rel = format!(
+                                        "{}/{}",
+                                        dir_rel.trim_end_matches('/'),
+                                        entry.file_name().to_string_lossy()
+                                    );
+                                    let cleaned = upsert_ini_section_keys(
+                                        &raw,
+                                        "[Autologin]",
+                                        &[("User", None), ("Session", None), ("Relogin", None)],
+                                    );
+                                    write_target_file(ctx, &rel, &cleaned, None)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if main_path.is_file() {
@@ -490,11 +553,13 @@ fn configure_display_manager_autologin(
     }
 
     if has_sddm {
+        let sddm_session = detect_sddm_default_session(ctx);
         configure_autologin_ini_dropin(
             ctx,
             "etc/sddm.conf.d/autologin.conf",
             "etc/sddm.conf",
-            None,
+            Some("etc/sddm.conf.d"),
+            sddm_session.as_deref(),
             autologin_user,
         )?;
     }
@@ -509,6 +574,7 @@ fn configure_display_manager_autologin(
             ctx,
             "etc/plasmalogin.conf.d/autologin.conf",
             "etc/plasmalogin.conf",
+            Some("etc/plasmalogin.conf.d"),
             plasma_session,
             autologin_user,
         )?;
@@ -550,6 +616,7 @@ fn configure_display_manager_autologin(
                 ],
             );
             write_target_file(ctx, lightdm_rel, &content, None)?;
+            remove_target_rel("etc/lightdm/lightdm.conf.d/autologin.conf", ctx);
         } else {
             if lightdm_path.is_file() {
                 let cleaned = upsert_ini_section_keys(
@@ -784,7 +851,7 @@ pub fn migrate_user_data(request: &InstallRequest, ctx: &MountContext) -> Result
     let existing_mnt = ctx
         .run(
             "findmnt",
-            &["-n", "-o", "TARGET", &cand.partition],
+            &["-n", "--first-only", "-o", "TARGET", &cand.partition],
             None,
             false,
         )
@@ -796,16 +863,48 @@ pub fn migrate_user_data(request: &InstallRequest, ctx: &MountContext) -> Result
                 .map(|l| l.trim().to_string())
                 .filter(|s| !s.is_empty())
         });
+    let cand_fs = ctx
+        .run(
+            "blkid",
+            &["-o", "value", "-s", "TYPE", &cand.partition],
+            None,
+            false,
+        )
+        .ok()
+        .map(|o| o.stdout.trim().to_ascii_lowercase())
+        .unwrap_or_default();
 
     let mut mounted_here = false;
-    let mount_dir = if let Some(ref existing) = existing_mnt {
+    let mount_dir = if let Some(existing) = existing_mnt.as_deref().filter(|_| cand_fs != "btrfs") {
         std::path::PathBuf::from(existing)
     } else {
         let mdir = Path::new("/run/parch-migrate-src");
-        fs::create_dir_all(mdir)?;
         let mnt_s = mdir.to_string_lossy().to_string();
-        let ro_res = ctx.run("mount", &["-o", "ro", &cand.partition, &mnt_s], None, false)?;
-        if ro_res.code == 0 {
+        let _ = ctx.run("umount", &[&mnt_s], None, false);
+        fs::create_dir_all(mdir)?;
+        let ro_opts = if cand_fs == "btrfs" {
+            "ro,subvolid=5"
+        } else {
+            "ro"
+        };
+        let ro_res = ctx.run(
+            "mount",
+            &["-o", ro_opts, &cand.partition, &mnt_s],
+            None,
+            false,
+        )?;
+        if ro_res.code == 0
+            || (cand_fs == "btrfs"
+                && existing_mnt.is_some()
+                && ctx
+                    .run(
+                        "mount",
+                        &["-o", "subvolid=5", &cand.partition, &mnt_s],
+                        None,
+                        false,
+                    )
+                    .is_ok_and(|o| o.code == 0))
+        {
             mounted_here = true;
             mdir.to_path_buf()
         } else {
@@ -1067,13 +1166,47 @@ pub struct NvidiaMeta {
     pub mkinitcpio_modules: Vec<String>,
 }
 
-fn resolve_nvidia_driver_packages(base_pkgs: &[String], multilib_ok: bool) -> Vec<String> {
+fn detect_target_kernel_packages(ctx: &MountContext) -> Vec<String> {
+    let mut kernels = Vec::new();
+    let modules_dir = ctx.target_root.join("usr/lib/modules");
+    if let Ok(rd) = fs::read_dir(&modules_dir) {
+        for entry in rd.flatten() {
+            if let Ok(raw) = fs::read_to_string(entry.path().join("pkgbase")) {
+                let name = raw.trim().to_string();
+                if !name.is_empty() && !kernels.contains(&name) {
+                    kernels.push(name);
+                }
+            }
+        }
+    }
+    kernels.sort();
+    if kernels.is_empty() {
+        kernels.push("linux".to_string());
+    }
+    kernels
+}
+
+fn resolve_nvidia_driver_packages_for_kernels(
+    base_pkgs: &[String],
+    multilib_ok: bool,
+    kernel_pkgs: &[String],
+) -> Vec<String> {
     let mut resolved = Vec::new();
     let mut push_unique = |pkg: &str| {
         if !pkg.is_empty() && !resolved.iter().any(|p| p == pkg) {
             resolved.push(pkg.to_string());
         }
     };
+
+    let effective_kernels: Vec<String> = if kernel_pkgs.is_empty() {
+        vec!["linux".to_string()]
+    } else {
+        kernel_pkgs.to_vec()
+    };
+
+    let is_stock_linux_only =
+        effective_kernels.len() == 1 && effective_kernels[0].as_str() == "linux";
+    let is_lts_only = effective_kernels.len() == 1 && effective_kernels[0].as_str() == "linux-lts";
 
     let mut has_nvidia_open = false;
     for raw in base_pkgs {
@@ -1082,17 +1215,37 @@ fn resolve_nvidia_driver_packages(base_pkgs: &[String], multilib_ok: bool) -> Ve
         }
         if raw == "nvidia-open" {
             has_nvidia_open = true;
+            if is_stock_linux_only {
+                push_unique("nvidia-open");
+            } else if is_lts_only {
+                push_unique("nvidia-open-lts");
+            } else {
+                push_unique("nvidia-open-dkms");
+            }
+        } else {
+            push_unique(raw);
         }
-        push_unique(raw);
     }
 
-    // Keep `linux` in sync with `nvidia-open` so `pacman -Sy` + `pacman -S` when
-    // `get_latest_packages = false` never leaves an older ISO kernel with a newer module.
+    // Keep installed kernel package(s) in sync with `nvidia-open*` so `pacman -Sy` + `pacman -S`
+    // when `get_latest_packages = false` never leaves an older ISO kernel with a newer module,
+    // and ensure `<kernel>-headers` are present when DKMS builds `nvidia-open-dkms`.
     if has_nvidia_open {
-        push_unique("linux");
+        let needs_dkms = !is_stock_linux_only && !is_lts_only;
+        for k in &effective_kernels {
+            push_unique(k);
+            if needs_dkms {
+                push_unique(&format!("{k}-headers"));
+            }
+        }
     }
 
     resolved
+}
+
+#[cfg(test)]
+fn resolve_nvidia_driver_packages(base_pkgs: &[String], multilib_ok: bool) -> Vec<String> {
+    resolve_nvidia_driver_packages_for_kernels(base_pkgs, multilib_ok, &["linux".to_string()])
 }
 
 pub fn configure_nvidia(
@@ -1109,11 +1262,9 @@ pub fn configure_nvidia(
         return Ok(meta);
     }
 
-    if source_policy == "nouveau"
-        || (source_policy == "auto" && probe.nvidia_support == NvidiaSupport::LegacyDropped)
-    {
+    if source_policy == "nouveau" || probe.nvidia_support == NvidiaSupport::LegacyDropped {
         ctx.log(
-            "Pre-Turing / dropped-support NVIDIA GPU detected: using in-kernel nouveau driver.",
+            "Pre-Turing / dropped-support NVIDIA GPU (or nouveau policy): using in-kernel nouveau driver.",
         );
         return Ok(meta);
     }
@@ -1161,7 +1312,9 @@ pub fn configure_nvidia(
         ok
     };
 
-    let install_pkgs = resolve_nvidia_driver_packages(&base_pkgs, multilib_ok);
+    let target_kernels = detect_target_kernel_packages(ctx);
+    let install_pkgs =
+        resolve_nvidia_driver_packages_for_kernels(&base_pkgs, multilib_ok, &target_kernels);
 
     ctx.log(&format!(
         "Online Mode active + Turing+ NVIDIA GPU detected: installing {}",
@@ -1173,16 +1326,38 @@ pub fn configure_nvidia(
 
     let res = chroot_run_with_retry(ctx, &cmd, retries, false)?;
     if res.code != 0 && !ctx.dry_run {
-        ctx.log(
-            "nvidia-open installation failed online; falling back safely to in-kernel nouveau.",
-        );
-        return Ok(meta);
+        let mut recovered = false;
+        if install_pkgs.iter().any(|p| p.starts_with("lib32-")) {
+            let core_pkgs: Vec<String> = install_pkgs
+                .iter()
+                .filter(|p| !p.starts_with("lib32-"))
+                .cloned()
+                .collect();
+            if !core_pkgs.is_empty() {
+                ctx.log(&format!(
+                    "NVIDIA install with lib32-* failed; retrying core packages: {}",
+                    core_pkgs.join(" ")
+                ));
+                let mut retry_cmd = vec!["pacman", "-S", "--noconfirm", "--needed"];
+                let retry_refs: Vec<&str> = core_pkgs.iter().map(String::as_str).collect();
+                retry_cmd.extend(retry_refs);
+                recovered = chroot_run_with_retry(ctx, &retry_cmd, retries, false)
+                    .map(|o| o.code == 0)
+                    .unwrap_or(false);
+            }
+        }
+        if !recovered {
+            ctx.log(
+                "nvidia-open installation failed online; falling back safely to in-kernel nouveau.",
+            );
+            return Ok(meta);
+        }
     }
 
     write_target_file(
         ctx,
         "etc/modprobe.d/nvidia-power.conf",
-        "options nvidia NVreg_PreserveVideoMemoryAllocations=1\n",
+        "options nvidia NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp\n",
         None,
     )?;
     write_target_file(
@@ -1257,8 +1432,7 @@ fn configure_target_plymouth(
     let pkgs = configured_plymouth_packages(cfg);
     let themes_dir = ctx.target_root.join("usr/share/plymouth/themes");
     let plymouth_bin = ctx.target_root.join("usr/bin/plymouth");
-    let preinstalled =
-        plymouth_bin.exists() || ctx.target_root.join("etc/plymouth/plymouthd.conf").exists();
+    let preinstalled = plymouth_bin.exists();
 
     let need_pkg_install = !ctx.dry_run
         && (!plymouth_bin.exists()
@@ -1348,9 +1522,12 @@ fn render_mkinitcpio_conf(
     enable_plymouth: bool,
 ) -> String {
     let mut out = Vec::new();
+    let mut seen_modules = false;
     for line in raw.lines() {
-        if line.starts_with("MODULES=(") && !nvidia_modules.is_empty() {
-            let mut existing: Vec<String> = line["MODULES=(".len()..]
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("MODULES=(") && !nvidia_modules.is_empty() {
+            seen_modules = true;
+            let mut existing: Vec<String> = trimmed["MODULES=(".len()..]
                 .trim_end_matches(')')
                 .split_whitespace()
                 .map(str::to_string)
@@ -1361,7 +1538,7 @@ fn render_mkinitcpio_conf(
                 }
             }
             out.push(format!("MODULES=({})", existing.join(" ")));
-        } else if line.trim_start().starts_with("HOOKS=(") {
+        } else if trimmed.starts_with("HOOKS=(") {
             let mut existing: Vec<String> = line.trim_start()["HOOKS=(".len()..]
                 .trim_end_matches(')')
                 .split_whitespace()
@@ -1421,6 +1598,9 @@ fn render_mkinitcpio_conf(
         } else {
             out.push(line.to_string());
         }
+    }
+    if !seen_modules && !nvidia_modules.is_empty() {
+        out.push(format!("MODULES=({})", nvidia_modules.join(" ")));
     }
     format!("{}\n", out.join("\n"))
 }
@@ -1572,9 +1752,16 @@ pub fn configure_mkinitcpio_and_bootloader(
 
             let root_uuid = blkid_uuid(&prepared.root_partition, ctx.dry_run);
             let subvol_opt = if prepared.filesystem == crate::model::FilesystemType::Btrfs {
-                " rootflags=subvol=@"
+                let root_sub = prepared
+                    .btrfs_subvolumes
+                    .iter()
+                    .find(|(mp, _)| mp == "/")
+                    .map(|(_, s)| s.trim_start_matches('/'))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("@");
+                format!(" rootflags=subvol={root_sub}")
             } else {
-                ""
+                String::new()
             };
             let refind_linux = format!(
                 "\"Boot with standard options\"  \"root=UUID={root_uuid} rw{subvol_opt} {}\"\n\
@@ -1589,6 +1776,10 @@ pub fn configure_mkinitcpio_and_bootloader(
                 "GRUB",
                 cfg,
             );
+            let btrfs_prober = ctx.target_root.join("etc/grub.d/35_parch_btrfs_dualboot");
+            if !ctx.dry_run && btrfs_prober.exists() {
+                let _ = fs::remove_file(btrfs_prober);
+            }
         }
         BootloaderBackend::Refind => {
             ctx.log("rEFInd requires UEFI; using GRUB on Legacy BIOS.");
@@ -1627,8 +1818,47 @@ fn is_foreign_efi_dir_name(name: &str) -> bool {
     !lower.starts_with('.')
         && !matches!(
             lower.as_str(),
-            "refind" | "boot" | "tools" | "parch" | "parchlinux"
+            "refind"
+                | "boot"
+                | "tools"
+                | "parch"
+                | "parchlinux"
+                | "dell"
+                | "hp"
+                | "hewlett-packard"
+                | "lenovo"
+                | "asus"
+                | "acer"
+                | "msi"
+                | "gigabyte"
+                | "insyde"
+                | "phoenix"
+                | "ami"
+                | "updatecapsule"
+                | "system volume information"
+                | "recovery"
         )
+}
+
+fn dir_contains_efi_file(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if dir_contains_efi_file(&path) {
+                return true;
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("efi"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_other_efi_bootloader(ctx: &MountContext) -> bool {
@@ -1637,17 +1867,40 @@ fn has_other_efi_bootloader(ctx: &MountContext) -> bool {
         return false;
     };
     entries.flatten().any(|entry| {
-        entry.path().is_dir()
-            && entry
-                .file_name()
-                .to_str()
-                .map(is_foreign_efi_dir_name)
-                .unwrap_or(false)
+        let p = entry.path();
+        if !p.is_dir() {
+            return false;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            return false;
+        };
+        if !is_foreign_efi_dir_name(&name) {
+            return false;
+        }
+        // Ignore empty systemd/Linux capsule directory often created with no foreign OS present.
+        if name.eq_ignore_ascii_case("linux") && !dir_contains_efi_file(&p) {
+            return false;
+        }
+        true
     })
+}
+
+fn same_block_dev(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 fn os_prober_output_has_other_os(
     output: &str,
+    request: &InstallRequest,
     prepared: &PreparedTarget,
     probe: &SystemProbe,
 ) -> bool {
@@ -1657,6 +1910,9 @@ fn os_prober_output_has_other_os(
         .filter(|d| d.is_live_media && !d.path.is_empty())
         .map(|d| d.path.as_str())
         .collect();
+    let target_erased_disk = (request.storage.mode == crate::model::PartitionMode::Erase
+        && !request.storage.target_disk.is_empty())
+    .then_some(request.storage.target_disk.as_str());
 
     for line in output.lines() {
         let trimmed = line.trim();
@@ -1668,20 +1924,49 @@ fn os_prober_output_has_other_os(
             Some((p, sub)) => (p, Some(sub)),
             None => (dev_part, None),
         };
-        if live_disks
-            .iter()
-            .any(|ld| base_part == *ld || base_part.starts_with(ld))
+        if base_part.starts_with("/dev/sr")
+            || base_part.starts_with("/dev/loop")
+            || base_part.starts_with("/dev/zram")
+            || base_part.starts_with("/dev/fd")
         {
             continue;
         }
-        if !prepared.root_partition.is_empty() && base_part == prepared.root_partition {
+        let parent_disk = crate::disk::parent_disk_path(base_part);
+        if live_disks
+            .iter()
+            .any(|ld| same_block_dev(base_part, ld) || same_block_dev(&parent_disk, ld))
+        {
             continue;
         }
-        if !prepared.boot_partition.is_empty() && base_part == prepared.boot_partition {
-            continue;
+        if let Some(erased) = target_erased_disk {
+            if same_block_dev(base_part, erased) || same_block_dev(&parent_disk, erased) {
+                continue;
+            }
         }
-        if !prepared.luks_backing_partition.is_empty()
-            && base_part == prepared.luks_backing_partition
+        if !prepared.root_partition.is_empty() {
+            let root_match = same_block_dev(base_part, &prepared.root_partition)
+                || (!prepared.lvm_vg_name.is_empty()
+                    && same_block_dev(
+                        base_part,
+                        &format!(
+                            "/dev/mapper/{}-{}",
+                            prepared.lvm_vg_name.replace('-', "--"),
+                            prepared
+                                .root_partition
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or("root")
+                                .replace('-', "--")
+                        ),
+                    ));
+            if root_match {
+                continue;
+            }
+        }
+        if same_block_dev(base_part, &prepared.boot_partition)
+            || same_block_dev(base_part, &prepared.home_partition)
+            || same_block_dev(base_part, &prepared.swap_partition)
+            || same_block_dev(base_part, &prepared.luks_backing_partition)
         {
             continue;
         }
@@ -1700,7 +1985,11 @@ fn os_prober_output_has_other_os(
     false
 }
 
-fn os_prober_detects_other_os(prepared: &PreparedTarget, probe: &SystemProbe) -> bool {
+fn os_prober_detects_other_os(
+    request: &InstallRequest,
+    prepared: &PreparedTarget,
+    probe: &SystemProbe,
+) -> bool {
     if !which_exists("os-prober") {
         return false;
     }
@@ -1708,7 +1997,112 @@ fn os_prober_detects_other_os(prepared: &PreparedTarget, probe: &SystemProbe) ->
         return false;
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    os_prober_output_has_other_os(&text, prepared, probe)
+    os_prober_output_has_other_os(&text, request, prepared, probe)
+}
+
+fn detect_other_btrfs_linux_os(
+    request: &InstallRequest,
+    prepared: &PreparedTarget,
+    probe: &SystemProbe,
+) -> bool {
+    if probe.disks.is_empty() || !nix::unistd::geteuid().is_root() {
+        return false;
+    }
+    let target_erased_disk = (request.storage.mode == crate::model::PartitionMode::Erase
+        && !request.storage.target_disk.is_empty())
+    .then_some(request.storage.target_disk.as_str());
+
+    let mnt_dir = std::path::PathBuf::from(format!(
+        "/run/parch-probe-other-btrfs-{}",
+        std::process::id()
+    ));
+
+    for disk in &probe.disks {
+        if disk.is_live_media {
+            continue;
+        }
+        if let Some(erased) = target_erased_disk {
+            if same_block_dev(&disk.path, erased) {
+                continue;
+            }
+        }
+        for part in &disk.partitions {
+            if !part.fs_type.eq_ignore_ascii_case("btrfs") {
+                continue;
+            }
+            if same_block_dev(&part.path, &prepared.root_partition)
+                || same_block_dev(&part.path, &prepared.boot_partition)
+                || same_block_dev(&part.path, &prepared.home_partition)
+                || same_block_dev(&part.path, &prepared.swap_partition)
+                || same_block_dev(&part.path, &prepared.luks_backing_partition)
+            {
+                continue;
+            }
+            if fs::create_dir_all(&mnt_dir).is_err() {
+                continue;
+            }
+            let mnt_s = mnt_dir.to_string_lossy().to_string();
+            let _ = Command::new("umount").arg(&mnt_s).output();
+            let mounted = Command::new("mount")
+                .args(["-o", "ro,subvol=@", &part.path, &mnt_s])
+                .output()
+                .is_ok_and(|o| o.status.success())
+                || Command::new("mount")
+                    .args(["-o", "subvol=@", &part.path, &mnt_s])
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+            let found = if mounted {
+                let has_os_release = mnt_dir.join("etc/os-release").is_file()
+                    || mnt_dir.join("usr/lib/os-release").is_file();
+                let has_kernel_or_grub = mnt_dir.join("boot/grub/grub.cfg").is_file()
+                    || fs::read_dir(mnt_dir.join("boot"))
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .any(|e| {
+                            e.file_name()
+                                .to_str()
+                                .is_some_and(|n| n.starts_with("vmlinuz-"))
+                        });
+                has_os_release && has_kernel_or_grub
+            } else {
+                false
+            };
+            if mounted {
+                let _ = Command::new("umount").arg(&mnt_s).output();
+            }
+            let _ = fs::remove_dir(&mnt_dir);
+            if found {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_multiple_oses(
+    request: &InstallRequest,
+    probe: &SystemProbe,
+    prepared: &PreparedTarget,
+    ctx: &MountContext,
+    bootloader_name: &str,
+) -> bool {
+    if ctx.dry_run {
+        return request.storage.mode == crate::model::PartitionMode::Alongside
+            || (probe.windows_detected
+                && request.storage.mode != crate::model::PartitionMode::Erase);
+    }
+    let other_efi = has_other_efi_bootloader(ctx);
+    let other_probed = os_prober_detects_other_os(request, prepared, probe);
+    let other_btrfs = detect_other_btrfs_linux_os(request, prepared, probe);
+    let multi_os = other_efi || other_probed || other_btrfs;
+    if multi_os {
+        ctx.log(&format!(
+            "Multiple OSes detected (efi={other_efi}, os_prober={other_probed}, btrfs_subvol={other_btrfs}) for {bootloader_name}."
+        ));
+    }
+    multi_os
 }
 
 fn resolve_refind_timeout(
@@ -1719,23 +2113,31 @@ fn resolve_refind_timeout(
     ctx: &MountContext,
 ) -> i64 {
     let dual_timeout = configured_timeout_s.max(1) as i64;
-    if ctx.dry_run {
-        let multi_os = request.storage.mode == crate::model::PartitionMode::Alongside
-            || (probe.windows_detected
-                && request.storage.mode != crate::model::PartitionMode::Erase);
-        return if multi_os { dual_timeout } else { -1 };
-    }
-    let multi_os = has_other_efi_bootloader(ctx) || os_prober_detects_other_os(prepared, probe);
-    if multi_os {
-        ctx.log(&format!(
-            "Multiple OSes detected: keeping rEFInd timeout at {dual_timeout}s."
-        ));
+    if detect_multiple_oses(request, probe, prepared, ctx, "rEFInd") {
+        ctx.log(&format!("Keeping rEFInd timeout at {dual_timeout}s."));
         dual_timeout
     } else {
         // In rEFInd, timeout -1 boots the default entry immediately unless a key is pressed,
         // whereas timeout 0 disables auto-boot and waits forever at the menu.
         ctx.log("Single OS detected: setting rEFInd timeout to -1 (immediate boot).");
         -1
+    }
+}
+
+fn resolve_grub_timeout(
+    configured_timeout_s: u64,
+    request: &InstallRequest,
+    probe: &SystemProbe,
+    prepared: &PreparedTarget,
+    ctx: &MountContext,
+) -> u64 {
+    let dual_timeout = configured_timeout_s.max(1);
+    if detect_multiple_oses(request, probe, prepared, ctx, "GRUB") {
+        ctx.log(&format!("Keeping GRUB timeout at {dual_timeout}s (menu)."));
+        dual_timeout
+    } else {
+        ctx.log("Single OS detected: setting GRUB_TIMEOUT=0 (immediate boot).");
+        0
     }
 }
 
@@ -1794,6 +2196,15 @@ pub fn deploy_refind_etc_config_and_themes(
     });
 
     let Some((src_label, src_conf_path)) = found_conf else {
+        let efi_conf_rel = "boot/efi/EFI/refind/refind.conf";
+        let efi_conf_path = ctx.target_root.join(efi_conf_rel);
+        if efi_conf_path.is_file() {
+            let raw_conf = fs::read_to_string(&efi_conf_path).with_context(|| {
+                format!("Failed to read rEFInd config {}", efi_conf_path.display())
+            })?;
+            let rendered = render_refind_conf_with_timeout(&raw_conf, timeout_s);
+            write_target_file(ctx, efi_conf_rel, &rendered, None)?;
+        }
         return Ok(());
     };
 
@@ -1999,6 +2410,168 @@ fn remove_target_packages_if_installed(
     }
 }
 
+const PARCH_BTRFS_GRUB_PROBER_SCRIPT: &str = r#"#!/bin/sh
+# Detect other Linux installations on Btrfs @ subvolumes missed by stock os-prober.
+
+[ "${GRUB_DISABLE_OS_PROBER:-false}" = "true" ] && exit 0
+command -v blkid >/dev/null 2>&1 || exit 0
+command -v findmnt >/dev/null 2>&1 || exit 0
+
+cur_src=$(findmnt -no SOURCE / 2>/dev/null || true)
+cur_dev=${cur_src%%\[*}
+[ -n "$cur_dev" ] && cur_dev=$(readlink -f "$cur_dev" 2>/dev/null || printf '%s' "$cur_dev")
+
+probed_devs=""
+if command -v os-prober >/dev/null 2>&1; then
+    probed_devs=$(os-prober 2>/dev/null | cut -d: -f1 | cut -d@ -f1 || true)
+fi
+
+mnt_dir="/run/parch-btrfs-prober.$$"
+mkdir -p "$mnt_dir" 2>/dev/null || mnt_dir="/tmp/parch-btrfs-prober.$$"
+mkdir -p "$mnt_dir" 2>/dev/null || exit 0
+cleanup() {
+    umount "$mnt_dir" 2>/dev/null || true
+    rmdir "$mnt_dir" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+for dev in $(blkid -t TYPE=btrfs -o device 2>/dev/null); do
+    case "$dev" in
+        /dev/sr*|/dev/loop*|/dev/zram*|/dev/fd*) continue ;;
+    esac
+    can_dev=$(readlink -f "$dev" 2>/dev/null || printf '%s' "$dev")
+    [ "$can_dev" = "$cur_dev" ] && continue
+
+    already_probed=0
+    for pdev in $probed_devs; do
+        can_p=$(readlink -f "$pdev" 2>/dev/null || printf '%s' "$pdev")
+        if [ "$can_p" = "$can_dev" ]; then
+            already_probed=1
+            break
+        fi
+    done
+    [ "$already_probed" = "1" ] && continue
+
+    if ! mount -o ro,subvol=@ "$can_dev" "$mnt_dir" 2>/dev/null; then
+        mount -o subvol=@ "$can_dev" "$mnt_dir" 2>/dev/null || continue
+    fi
+
+    os_rel=""
+    if [ -f "$mnt_dir/etc/os-release" ]; then
+        os_rel="$mnt_dir/etc/os-release"
+    elif [ -f "$mnt_dir/usr/lib/os-release" ]; then
+        os_rel="$mnt_dir/usr/lib/os-release"
+    fi
+
+    if [ -n "$os_rel" ]; then
+        pretty=$(grep -E '^PRETTY_NAME=' "$os_rel" | head -n1 | sed 's/^PRETTY_NAME=//; s/^"//; s/"$//')
+        [ -n "$pretty" ] || pretty="Linux"
+        uuid=$(blkid -s UUID -o value "$can_dev" 2>/dev/null || true)
+        if [ -n "$uuid" ]; then
+            ucodes=""
+            for uc in intel-ucode.img amd-ucode.img; do
+                [ -f "$mnt_dir/boot/$uc" ] && ucodes="$ucodes /@/boot/$uc"
+            done
+            emitted=0
+            for kpath in "$mnt_dir"/boot/vmlinuz-linux "$mnt_dir"/boot/vmlinuz-linux-* "$mnt_dir"/boot/vmlinuz-*; do
+                [ -f "$kpath" ] || continue
+                kfile=$(basename "$kpath")
+                ksuf=${kfile#vmlinuz-}
+                initrd_file="initramfs-${ksuf}.img"
+                [ -f "$mnt_dir/boot/$initrd_file" ] || continue
+                safe_title=$(printf '%s' "$pretty ($ksuf on $dev)" | sed "s/'/'\\\\''/g")
+                cat <<EOF
+menuentry '${safe_title}' --class arch --class gnu-linux --class gnu --class os {
+	insmod gzio
+	insmod part_gpt
+	insmod part_msdos
+	insmod btrfs
+	search --no-floppy --fs-uuid --set=root ${uuid}
+	linux /@/boot/${kfile} root=UUID=${uuid} rw rootflags=subvol=@ quiet splash
+	initrd${ucodes} /@/boot/${initrd_file}
+}
+EOF
+                emitted=1
+                break
+            done
+            if [ "$emitted" = "0" ] && [ -f "$mnt_dir/boot/grub/grub.cfg" ]; then
+                safe_title=$(printf '%s' "$pretty (on $dev)" | sed "s/'/'\\\\''/g")
+                cat <<EOF
+menuentry '${safe_title}' --class arch --class gnu-linux --class gnu --class os {
+	insmod gzio
+	insmod part_gpt
+	insmod part_msdos
+	insmod btrfs
+	search --no-floppy --fs-uuid --set=root ${uuid}
+	configfile /@/boot/grub/grub.cfg
+}
+EOF
+            fi
+        fi
+    fi
+
+    umount "$mnt_dir" 2>/dev/null || true
+done
+
+exit 0
+"#;
+
+fn render_grub_default_config(
+    existing: &str,
+    cmdline_str: &str,
+    timeout_s: u64,
+    need_cryptodisk: bool,
+) -> String {
+    let timeout_style = if timeout_s == 0 { "hidden" } else { "menu" };
+    let mut updated = Vec::new();
+    let (mut seen_cmd, mut seen_to, mut seen_style, mut seen_prober, mut seen_crypto) =
+        (false, false, false, false, false);
+    for line in existing.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("GRUB_CMDLINE_LINUX_DEFAULT=") {
+            updated.push(format!("GRUB_CMDLINE_LINUX_DEFAULT=\"{cmdline_str}\""));
+            seen_cmd = true;
+        } else if trimmed.starts_with("GRUB_TIMEOUT=") {
+            updated.push(format!("GRUB_TIMEOUT={timeout_s}"));
+            seen_to = true;
+        } else if trimmed.starts_with("GRUB_TIMEOUT_STYLE=")
+            || trimmed.starts_with("#GRUB_TIMEOUT_STYLE=")
+        {
+            updated.push(format!("GRUB_TIMEOUT_STYLE={timeout_style}"));
+            seen_style = true;
+        } else if trimmed.starts_with("GRUB_DISABLE_OS_PROBER=")
+            || trimmed.starts_with("#GRUB_DISABLE_OS_PROBER=")
+        {
+            updated.push("GRUB_DISABLE_OS_PROBER=false".to_string());
+            seen_prober = true;
+        } else if need_cryptodisk
+            && (trimmed.starts_with("GRUB_ENABLE_CRYPTODISK=")
+                || trimmed.starts_with("#GRUB_ENABLE_CRYPTODISK="))
+        {
+            updated.push("GRUB_ENABLE_CRYPTODISK=y".to_string());
+            seen_crypto = true;
+        } else {
+            updated.push(line.to_string());
+        }
+    }
+    if !seen_cmd {
+        updated.push(format!("GRUB_CMDLINE_LINUX_DEFAULT=\"{cmdline_str}\""));
+    }
+    if !seen_to {
+        updated.push(format!("GRUB_TIMEOUT={timeout_s}"));
+    }
+    if !seen_style {
+        updated.push(format!("GRUB_TIMEOUT_STYLE={timeout_style}"));
+    }
+    if !seen_prober {
+        updated.push("GRUB_DISABLE_OS_PROBER=false".to_string());
+    }
+    if need_cryptodisk && !seen_crypto {
+        updated.push("GRUB_ENABLE_CRYPTODISK=y".to_string());
+    }
+    format!("{}\n", updated.join("\n"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn install_grub(
     request: &InstallRequest,
@@ -2022,11 +2595,14 @@ fn install_grub(
         )?;
     }
 
+    let effective_timeout_s = resolve_grub_timeout(timeout_s, request, probe, prepared, ctx);
     let cmdline_str = cmdline.join(" ");
+    let need_cryptodisk =
+        !prepared.luks_backing_partition.is_empty() && prepared.boot_partition.is_empty();
     let grub_default = ctx.target_root.join("etc/default/grub");
     if ctx.dry_run {
         ctx.log(&format!(
-            "[dry-run] Would configure GRUB cmdline: {cmdline_str}"
+            "[dry-run] Would configure GRUB cmdline: {cmdline_str} (GRUB_TIMEOUT={effective_timeout_s})"
         ));
     } else {
         let existing = if grub_default.is_file() {
@@ -2034,36 +2610,24 @@ fn install_grub(
         } else {
             String::new()
         };
-        let mut updated = Vec::new();
-        let (mut seen_cmd, mut seen_to, mut seen_prober) = (false, false, false);
-        for line in existing.lines() {
-            if line.starts_with("GRUB_CMDLINE_LINUX_DEFAULT=") {
-                updated.push(format!("GRUB_CMDLINE_LINUX_DEFAULT=\"{cmdline_str}\""));
-                seen_cmd = true;
-            } else if line.starts_with("GRUB_TIMEOUT=") {
-                updated.push(format!("GRUB_TIMEOUT={timeout_s}"));
-                seen_to = true;
-            } else if line.starts_with("GRUB_DISABLE_OS_PROBER=") {
-                updated.push("GRUB_DISABLE_OS_PROBER=false".to_string());
-                seen_prober = true;
-            } else {
-                updated.push(line.to_string());
-            }
-        }
-        if !seen_cmd {
-            updated.push(format!("GRUB_CMDLINE_LINUX_DEFAULT=\"{cmdline_str}\""));
-        }
-        if !seen_to {
-            updated.push(format!("GRUB_TIMEOUT={timeout_s}"));
-        }
-        if !seen_prober {
-            updated.push("GRUB_DISABLE_OS_PROBER=false".to_string());
-        }
+        let rendered = render_grub_default_config(
+            &existing,
+            &cmdline_str,
+            effective_timeout_s,
+            need_cryptodisk,
+        );
         if let Some(p) = grub_default.parent() {
             fs::create_dir_all(p)?;
         }
-        fs::write(&grub_default, format!("{}\n", updated.join("\n")))?;
+        fs::write(&grub_default, rendered)?;
     }
+
+    write_target_file(
+        ctx,
+        "etc/grub.d/35_parch_btrfs_dualboot",
+        PARCH_BTRFS_GRUB_PROBER_SCRIPT,
+        Some(0o755),
+    )?;
 
     let target_uefi = request.parch.effective_target_uefi(probe);
     if target_uefi {
@@ -2284,13 +2848,59 @@ fn move_target_rel(src: &str, dst: &str, ctx: &MountContext) -> Result<()> {
 pub fn run_post_install_cleanup(cfg: &Value, ctx: &MountContext) -> Result<()> {
     let remove_pkgs = get_str_list(cfg, "packages", "remove");
     if !remove_pkgs.is_empty() {
+        if !ctx.dry_run {
+            let keep_explicit = [
+                "btrfs-progs",
+                "cryptsetup",
+                "dosfstools",
+                "e2fsprogs",
+                "efibootmgr",
+                "f2fs-tools",
+                "lvm2",
+                "os-prober",
+                "xfsprogs",
+            ];
+            for pkg in keep_explicit {
+                if is_target_package_installed(ctx, pkg) {
+                    let _ = chroot_run(ctx, &["pacman", "-D", "--asexplicit", pkg], None, false);
+                }
+            }
+        }
         ctx.log(&format!(
             "Removing live packages: {}",
             remove_pkgs.join(" ")
         ));
-        for pkg in &remove_pkgs {
-            if !pkg.trim().is_empty() {
-                let _ = chroot_run(ctx, &["pacman", "-Rns", "--noconfirm", pkg], None, false);
+        if ctx.dry_run {
+            for pkg in &remove_pkgs {
+                if !pkg.trim().is_empty() {
+                    let _ = chroot_run(ctx, &["pacman", "-Rns", "--noconfirm", pkg], None, false);
+                }
+            }
+        } else {
+            let installed: Vec<String> = remove_pkgs
+                .iter()
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty() && is_target_package_installed(ctx, p))
+                .map(str::to_string)
+                .collect();
+            if !installed.is_empty() {
+                let mut batch_args = Vec::with_capacity(3 + installed.len());
+                batch_args.extend(["pacman", "-Rns", "--noconfirm"]);
+                batch_args.extend(installed.iter().map(String::as_str));
+                if chroot_run(ctx, &batch_args, None, false)
+                    .map(|o| o.code != 0)
+                    .unwrap_or(true)
+                {
+                    for pkg in &installed {
+                        if let Err(err) =
+                            chroot_run(ctx, &["pacman", "-Rns", "--noconfirm", pkg], None, true)
+                        {
+                            ctx.log(&format!(
+                                "Warning: failed to remove live package '{pkg}' ({err}); continuing."
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2375,6 +2985,9 @@ mod tests {
         fs::create_dir_all(efi_root.join("refind")).expect("test operation failed");
         fs::create_dir_all(efi_root.join("BOOT")).expect("test operation failed");
         fs::create_dir_all(efi_root.join("tools")).expect("test operation failed");
+        fs::create_dir_all(efi_root.join("Linux")).expect("test operation failed");
+        fs::create_dir_all(efi_root.join("HP")).expect("test operation failed");
+        fs::create_dir_all(efi_root.join("UpdateCapsule")).expect("test operation failed");
 
         let ctx = MountContext::new(tmp.clone(), false, |_| {});
         assert!(!has_other_efi_bootloader(&ctx));
@@ -2387,6 +3000,14 @@ mod tests {
 
     #[test]
     fn test_os_prober_output_filters_target_and_live_usb() {
+        let req = InstallRequest {
+            storage: crate::model::StoragePlan {
+                mode: crate::model::PartitionMode::Erase,
+                target_disk: "/dev/vda".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let prepared = PreparedTarget {
             efi_partition: "/dev/vda1".into(),
             root_partition: "/dev/vda2".into(),
@@ -2405,17 +3026,27 @@ mod tests {
 /dev/vda2:Parch Linux:Parch:linux
 /dev/vda1@/EFI/refind/refind_x64.efi:rEFInd:rEFInd:efi
 /dev/sdb1@/EFI/BOOT/bootx64.efi:LiveUSB:LiveUSB:efi
+/dev/sr0@/EFI/systemd/systemd-bootx64.efi:LiveCD:LiveCD:efi
+/dev/loop0:ParchLive:Parch:linux
 ";
         assert!(!os_prober_output_has_other_os(
-            single_out, &prepared, &probe
+            single_out, &req, &prepared, &probe
         ));
 
+        let req_refresh = InstallRequest {
+            storage: crate::model::StoragePlan {
+                mode: crate::model::PartitionMode::Refresh,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let dual_same_esp = "\
 /dev/vda2:Parch Linux:Parch:linux
 /dev/vda1@/EFI/Microsoft/Boot/bootmgfw.efi:Windows Boot Manager:Windows:efi
 ";
         assert!(os_prober_output_has_other_os(
             dual_same_esp,
+            &req_refresh,
             &prepared,
             &probe
         ));
@@ -2423,6 +3054,7 @@ mod tests {
         let dual_other_disk = "/dev/nvme0n1p2:Ubuntu 24.04 LTS:Ubuntu:linux\n";
         assert!(os_prober_output_has_other_os(
             dual_other_disk,
+            &req,
             &prepared,
             &probe
         ));
@@ -2449,6 +3081,49 @@ mod tests {
 
         fs::create_dir_all(efi_root.join("Microsoft")).expect("test operation failed");
         assert_eq!(resolve_refind_timeout(5, &req, &probe, &prepared, &ctx), 5);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_grub_timeout_and_render_grub_default() {
+        let tmp = std::env::temp_dir().join(format!("parch_grub_to_{}", std::process::id()));
+        let efi_root = tmp.join("boot/efi/EFI");
+        fs::create_dir_all(efi_root.join("Parch")).expect("test operation failed");
+        fs::create_dir_all(efi_root.join("BOOT")).expect("test operation failed");
+
+        let prepared = PreparedTarget {
+            efi_partition: "/dev/vda1".into(),
+            root_partition: "/dev/vda2".into(),
+            ..Default::default()
+        };
+        let req = InstallRequest {
+            storage: crate::model::StoragePlan {
+                mode: crate::model::PartitionMode::Erase,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let probe = SystemProbe::default();
+        let ctx = MountContext::new(tmp.clone(), false, |_| {});
+
+        assert_eq!(resolve_grub_timeout(5, &req, &probe, &prepared, &ctx), 0);
+
+        fs::create_dir_all(efi_root.join("Microsoft")).expect("test operation failed");
+        assert_eq!(resolve_grub_timeout(5, &req, &probe, &prepared, &ctx), 5);
+
+        let raw = "GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\nGRUB_TIMEOUT_STYLE=menu\nGRUB_CMDLINE_LINUX_DEFAULT=\"quiet\"\n#GRUB_ENABLE_CRYPTODISK=y\n#GRUB_DISABLE_OS_PROBER=false\n";
+        let single_rendered = render_grub_default_config(raw, "quiet splash", 0, false);
+        assert!(single_rendered.contains("GRUB_TIMEOUT=0\n"));
+        assert!(single_rendered.contains("GRUB_TIMEOUT_STYLE=hidden\n"));
+        assert!(single_rendered.contains("GRUB_DISABLE_OS_PROBER=false\n"));
+        assert!(single_rendered.contains("#GRUB_ENABLE_CRYPTODISK=y\n"));
+
+        let dual_luks_rendered = render_grub_default_config(raw, "quiet splash", 5, true);
+        assert!(dual_luks_rendered.contains("GRUB_TIMEOUT=5\n"));
+        assert!(dual_luks_rendered.contains("GRUB_TIMEOUT_STYLE=menu\n"));
+        assert!(dual_luks_rendered.contains("GRUB_DISABLE_OS_PROBER=false\n"));
+        assert!(dual_luks_rendered.contains("\nGRUB_ENABLE_CRYPTODISK=y\n"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2596,7 +3271,7 @@ mod tests {
     }
 
     #[test]
-    fn test_grub_mode_uefi_and_legacy_bios_selection() {
+    fn test_grub_follows_host_uefi_and_legacy_bios() {
         let cfg = crate::config::load_config(None).expect("test operation failed");
         let nv = NvidiaMeta::default();
         let prepared = PreparedTarget {
@@ -2605,14 +3280,45 @@ mod tests {
             ..Default::default()
         };
 
-        // Case 1: Host booted UEFI, user selects GRUB Legacy BIOS
+        // Case 1: Host booted UEFI -> GRUB installs strictly in UEFI mode even if grub_mode differs
         let probe_uefi = SystemProbe {
             is_uefi: true,
             ..Default::default()
         };
+        let mut req_uefi = InstallRequest::default();
+        req_uefi.parch.bootloader = BootloaderBackend::Grub;
+        req_uefi.parch.grub_mode = crate::model::GrubMode::Bios;
+        req_uefi.storage.target_disk = "/dev/vda".into();
+        let logs_uefi = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logs_uc = std::sync::Arc::clone(&logs_uefi);
+        let ctx_u = MountContext::new(
+            std::path::PathBuf::from("/mnt/dry-grub-uefi"),
+            true,
+            move |l| {
+                logs_uc
+                    .lock()
+                    .expect("test operation failed")
+                    .push(l.to_string());
+            },
+        );
+        configure_mkinitcpio_and_bootloader(&req_uefi, &probe_uefi, &prepared, &cfg, &nv, &ctx_u)
+            .expect("test operation failed");
+        let out_u = logs_uefi.lock().expect("test operation failed").join("\n");
+        assert!(
+            out_u.contains(
+                "grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Parch --recheck"
+            ),
+            "expected x86_64-efi on UEFI host: {out_u}"
+        );
+
+        // Case 2: Host booted Legacy BIOS -> GRUB and rEFInd fallback both install strictly in Legacy BIOS mode
+        let probe_bios = SystemProbe {
+            is_uefi: false,
+            ..Default::default()
+        };
         let mut req_bios = InstallRequest::default();
         req_bios.parch.bootloader = BootloaderBackend::Grub;
-        req_bios.parch.grub_mode = crate::model::GrubMode::Bios;
+        req_bios.parch.grub_mode = crate::model::GrubMode::Uefi;
         req_bios.storage.target_disk = "/dev/vda".into();
         let logs_bios = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let logs_bc = std::sync::Arc::clone(&logs_bios);
@@ -2626,42 +3332,12 @@ mod tests {
                     .push(l.to_string());
             },
         );
-        configure_mkinitcpio_and_bootloader(&req_bios, &probe_uefi, &prepared, &cfg, &nv, &ctx_b)
+        configure_mkinitcpio_and_bootloader(&req_bios, &probe_bios, &prepared, &cfg, &nv, &ctx_b)
             .expect("test operation failed");
         let out_b = logs_bios.lock().expect("test operation failed").join("\n");
         assert!(
             out_b.contains("grub-install --target=i386-pc --recheck /dev/vda"),
-            "expected i386-pc target when Bios selected: {out_b}"
-        );
-
-        // Case 2: Host booted Legacy BIOS, user selects GRUB UEFI
-        let probe_bios = SystemProbe {
-            is_uefi: false,
-            ..Default::default()
-        };
-        let mut req_uefi = InstallRequest::default();
-        req_uefi.parch.bootloader = BootloaderBackend::Grub;
-        req_uefi.parch.grub_mode = crate::model::GrubMode::Uefi;
-        let logs_uefi = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let logs_uc = std::sync::Arc::clone(&logs_uefi);
-        let ctx_u = MountContext::new(
-            std::path::PathBuf::from("/mnt/dry-grub-uefi"),
-            true,
-            move |l| {
-                logs_uc
-                    .lock()
-                    .expect("test operation failed")
-                    .push(l.to_string());
-            },
-        );
-        configure_mkinitcpio_and_bootloader(&req_uefi, &probe_bios, &prepared, &cfg, &nv, &ctx_u)
-            .expect("test operation failed");
-        let out_u = logs_uefi.lock().expect("test operation failed").join("\n");
-        assert!(
-            out_u.contains(
-                "grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Parch --recheck --removable --no-nvram"
-            ),
-            "expected x86_64-efi with --removable --no-nvram when cross-installing from BIOS: {out_u}"
+            "expected i386-pc on Legacy BIOS host: {out_b}"
         );
     }
 
@@ -2694,7 +3370,48 @@ mod tests {
                 "nvidia-utils",
                 "egl-wayland",
                 "nvidia-prime",
+                "linux"
+            ]
+        );
+
+        assert_eq!(
+            resolve_nvidia_driver_packages_for_kernels(&base, false, &["linux-lts".to_string()]),
+            vec![
+                "nvidia-open-lts",
+                "nvidia-utils",
+                "egl-wayland",
+                "nvidia-prime",
+                "linux-lts",
+            ]
+        );
+
+        assert_eq!(
+            resolve_nvidia_driver_packages_for_kernels(&base, false, &["linux-zen".to_string()]),
+            vec![
+                "nvidia-open-dkms",
+                "nvidia-utils",
+                "egl-wayland",
+                "nvidia-prime",
+                "linux-zen",
+                "linux-zen-headers",
+            ]
+        );
+
+        assert_eq!(
+            resolve_nvidia_driver_packages_for_kernels(
+                &base,
+                false,
+                &["linux".to_string(), "linux-lts".to_string()],
+            ),
+            vec![
+                "nvidia-open-dkms",
+                "nvidia-utils",
+                "egl-wayland",
+                "nvidia-prime",
                 "linux",
+                "linux-headers",
+                "linux-lts",
+                "linux-lts-headers",
             ]
         );
     }

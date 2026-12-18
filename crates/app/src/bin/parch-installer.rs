@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use parch_installer_core::config::{
-    get_str, load_config, resolve_distro_branding, validate_config,
+    get_bool, get_str, load_config, resolve_distro_branding, validate_config, ENV_CONFIG_DIR,
 };
 use parch_installer_core::model::InstallRequest;
 use parch_installer_core::probe::probe_system;
@@ -53,6 +53,15 @@ fn main() -> Result<()> {
         }
     }
 
+    if config_dir.is_none() {
+        if let Ok(env_dir) = env::var(ENV_CONFIG_DIR) {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                config_dir = Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+
     if check_config {
         let notes = validate_config(config_dir.as_deref())?;
         for n in notes {
@@ -66,11 +75,11 @@ fn main() -> Result<()> {
 
     let cfg_dir_c = config_dir.clone();
     app.connect_activate(move |app| {
-        parch_installer_ui::set_language_from_environment();
         if let Some(win) = app.active_window() {
             win.present();
             return;
         }
+        parch_installer_ui::set_language_from_environment();
         let cfg = match load_config(cfg_dir_c.as_deref()) {
             Ok(c) => c,
             Err(e) => {
@@ -80,13 +89,14 @@ fn main() -> Result<()> {
         };
         let branding = resolve_distro_branding(&cfg);
         let probe = probe_system(&cfg);
-        let request = InstallRequest {
+        let mut request = InstallRequest {
             timezone: get_str(&cfg, "locale", "default_timezone", "UTC").to_string(),
             locale: get_str(&cfg, "locale", "default_locale", "en_US.UTF-8").to_string(),
             keyboard_layout: get_str(&cfg, "locale", "default_keyboard_layout", "us").to_string(),
             keyboard_variant: get_str(&cfg, "locale", "default_keyboard_variant", "").to_string(),
             ..Default::default()
         };
+        request.parch.enable_migration = get_bool(&cfg, "parch", "allow_migration", true);
 
         let shared = Rc::new(RefCell::new(InstallerState {
             cfg,

@@ -370,9 +370,9 @@ impl InstallerWindow {
                             if failed.is_empty() {
                                 Ok(())
                             } else {
-                                Err(format!(
-                                    "System requirements check failed: {}.",
-                                    failed.join(", ")
+                                Err(crate::tr_args(
+                                    "err-welcome-requirements",
+                                    &[("items", &failed.join(", "))],
                                 ))
                             }
                         })),
@@ -680,8 +680,8 @@ impl InstallerWindow {
 
         let obj_c = self.clone();
         let st_c = Rc::clone(state);
-        glib::timeout_add_local(Duration::from_millis(60), move || {
-            if let Ok(new_probe) = rx.try_recv() {
+        glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+            Ok(new_probe) => {
                 {
                     let mut st = st_c.borrow_mut();
                     let allow_def = parch_installer_core::config::get_bool(
@@ -701,9 +701,10 @@ impl InstallerWindow {
                 let toast = adw::Toast::new(&crate::tr("recheck-toast"));
                 toast.set_timeout(3);
                 obj_c.imp().toast_overlay.add_toast(toast);
-                return glib::ControlFlow::Break;
+                glib::ControlFlow::Break
             }
-            glib::ControlFlow::Continue
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
         });
     }
 
@@ -747,8 +748,8 @@ impl InstallerWindow {
 
         let upg_c = upg.clone();
         let st_c = Rc::clone(state);
-        glib::timeout_add_local(Duration::from_millis(60), move || {
-            if let Ok(found) = rx.try_recv() {
+        glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+            Ok(found) => {
                 let msg = if found.is_empty() {
                     crate::tr("users-none-found")
                 } else {
@@ -756,9 +757,13 @@ impl InstallerWindow {
                 };
                 upg_c.set_scanning_busy(false, &msg);
                 upg_c.set_candidates(found, &st_c);
-                return glib::ControlFlow::Break;
+                glib::ControlFlow::Break
             }
-            glib::ControlFlow::Continue
+            Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                upg_c.set_scanning_busy(false, &crate::tr("users-none-found"));
+                glib::ControlFlow::Break
+            }
         });
     }
 
@@ -784,7 +789,9 @@ impl InstallerWindow {
 
         let (key, title, focus_w, on_enter_opt) = {
             let steps = imp.steps.borrow();
-            let s = &steps[target_idx];
+            let Some(s) = steps.get(target_idx) else {
+                return;
+            };
             (
                 s.key.clone(),
                 s.title.clone(),
@@ -802,12 +809,17 @@ impl InstallerWindow {
             row.remove_css_class("step-active");
             row.remove_css_class("step-done");
             let ico = &icons[i];
+            let step_num = (i + 1).to_string();
+            let step_title = steps.get(i).map(|s| s.title.as_str()).unwrap_or("");
             if i < target_idx {
                 row.add_css_class("step-done");
-                ico.set_icon_name(Some("emblem-ok-symbolic"));
+                ico.set_icon_name(Some("object-select-symbolic"));
                 set_a11y_label(
                     row,
-                    &format!("Completed step {}: {}", i + 1, steps[i].title),
+                    &crate::tr_args(
+                        "step-a11y-done",
+                        &[("num", &step_num), ("title", step_title)],
+                    ),
                     None,
                 );
             } else if i == target_idx {
@@ -815,14 +827,20 @@ impl InstallerWindow {
                 ico.set_icon_name(Some("go-next-symbolic"));
                 set_a11y_label(
                     row,
-                    &format!("Current step {}: {}", i + 1, steps[i].title),
+                    &crate::tr_args(
+                        "step-a11y-current",
+                        &[("num", &step_num), ("title", step_title)],
+                    ),
                     None,
                 );
             } else {
                 ico.set_icon_name(Some("media-record-symbolic"));
                 set_a11y_label(
                     row,
-                    &format!("Upcoming step {}: {}", i + 1, steps[i].title),
+                    &crate::tr_args(
+                        "step-a11y-upcoming",
+                        &[("num", &step_num), ("title", step_title)],
+                    ),
                     None,
                 );
             }
@@ -876,11 +894,10 @@ impl InstallerWindow {
         let idx = imp.current_idx.get();
         let (key, val_opt, len) = {
             let steps = imp.steps.borrow();
-            (
-                steps[idx].key.clone(),
-                steps[idx].validate.clone(),
-                steps.len(),
-            )
+            let Some(step) = steps.get(idx) else {
+                return;
+            };
+            (step.key.clone(), step.validate.clone(), steps.len())
         };
         if key == "install" || key == "finished" {
             return;
@@ -902,7 +919,9 @@ impl InstallerWindow {
         if imp.installing.get() || idx == 0 {
             return;
         }
-        let key = imp.steps.borrow()[idx].key.clone();
+        let Some(key) = imp.steps.borrow().get(idx).map(|s| s.key.clone()) else {
+            return;
+        };
         if key == "install" || key == "finished" {
             return;
         }
@@ -1089,14 +1108,23 @@ impl InstallerWindow {
         });
 
         let obj_c = self.clone();
-        glib::timeout_add_local(Duration::from_millis(50), move || {
-            while let Ok(ev) = rx.try_recv() {
-                let done = obj_c.handle_worker_event(ev);
-                if done {
+        glib::timeout_add_local(Duration::from_millis(50), move || loop {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    if obj_c.handle_worker_event(ev) {
+                        return glib::ControlFlow::Break;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let msg = crate::tr("err-worker-disconnected");
+                    let _ = obj_c.handle_worker_event(WorkerEvent::Failed {
+                        title: crate::tr("finished-failed"),
+                        details: msg,
+                    });
                     return glib::ControlFlow::Break;
                 }
             }
-            glib::ControlFlow::Continue
         });
     }
 
@@ -1129,13 +1157,9 @@ impl InstallerWindow {
                 if let Some(ref fpg) = *imp.finished_page.borrow() {
                     fpg.show_result(true, None, None, &full_log);
                 }
-                let fin_idx = imp
-                    .steps
-                    .borrow()
-                    .iter()
-                    .position(|s| s.key == "finished")
-                    .unwrap_or_else(|| imp.steps.borrow().len().saturating_sub(1));
-                self.go_to_step(fin_idx, true);
+                if let Some(fin_idx) = imp.steps.borrow().iter().position(|s| s.key == "finished") {
+                    self.go_to_step(fin_idx, true);
+                }
                 true
             }
             WorkerEvent::Failed { title, details } => {
@@ -1147,13 +1171,9 @@ impl InstallerWindow {
                 if let Some(ref fpg) = *imp.finished_page.borrow() {
                     fpg.show_result(false, Some(&title), Some(&details), &full_log);
                 }
-                let fin_idx = imp
-                    .steps
-                    .borrow()
-                    .iter()
-                    .position(|s| s.key == "finished")
-                    .unwrap_or_else(|| imp.steps.borrow().len().saturating_sub(1));
-                self.go_to_step(fin_idx, true);
+                if let Some(fin_idx) = imp.steps.borrow().iter().position(|s| s.key == "finished") {
+                    self.go_to_step(fin_idx, true);
+                }
                 true
             }
             WorkerEvent::Error { message } => {

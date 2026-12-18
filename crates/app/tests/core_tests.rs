@@ -12,9 +12,9 @@ use parch_installer_core::disk::{prepare_storage, render_fstab, MountContext};
 use parch_installer_core::engine::execute_install;
 use parch_installer_core::model::{
     is_extended_part_type, is_mbr_table, AlongsideConfig, BootloaderBackend, DiskInfo,
-    FilesystemType, GrubMode, InstallRequest, ManualPartitionConfig, NvidiaSupport, PartitionInfo,
-    PartitionMode, PartitionOpKind, PartitionOperation, RefreshHomeMigration, StoragePlan,
-    SwapMode, SystemProbe, WorkerEvent,
+    FilesystemType, GrubMode, InstallRequest, ManualPartitionConfig, NvidiaSupport, ParchSettings,
+    PartitionInfo, PartitionMode, PartitionOpKind, PartitionOperation, RefreshHomeMigration,
+    StoragePlan, SwapMode, SystemProbe, WorkerEvent,
 };
 use parch_installer_core::probe::classify_nvidia_device_id;
 
@@ -1314,7 +1314,7 @@ fn mbr_extended_and_logical_partition_operations_dry_run() {
 }
 
 #[test]
-fn grub_mode_controls_erase_disk_efi_vs_legacy_layout() {
+fn host_firmware_controls_erase_disk_efi_vs_legacy_layout() {
     let cfg = load_config(None).expect("test operation failed");
     let disk = DiskInfo {
         path: "/dev/vda".into(),
@@ -1323,34 +1323,10 @@ fn grub_mode_controls_erase_disk_efi_vs_legacy_layout() {
         ..Default::default()
     };
 
-    // Host UEFI + GRUB Bios => no EFI partition created
+    // Host UEFI + GRUB => UEFI GPT + EFI partition created even if grub_mode says Bios
     let probe_uefi = SystemProbe {
         is_uefi: true,
         disks: vec![disk.clone()],
-        ..Default::default()
-    };
-    let mut req_bios = InstallRequest {
-        storage: StoragePlan {
-            mode: PartitionMode::Erase,
-            target_disk: "/dev/vda".into(),
-            filesystem: FilesystemType::Btrfs,
-            swap_mode: SwapMode::None,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    req_bios.parch.bootloader = BootloaderBackend::Grub;
-    req_bios.parch.grub_mode = GrubMode::Bios;
-    let mut ctx_bios = MountContext::new(PathBuf::from("/mnt/dry-grub-erase-bios"), true, |_| {});
-    let prep_bios = prepare_storage(&req_bios, &probe_uefi, &cfg, &mut ctx_bios)
-        .expect("test operation failed");
-    assert!(prep_bios.efi_partition.is_empty());
-    assert_eq!(prep_bios.root_partition, "/dev/vda1");
-
-    // Host Legacy BIOS + GRUB Uefi => GPT EFI partition created
-    let probe_bios = SystemProbe {
-        is_uefi: false,
-        disks: vec![disk],
         ..Default::default()
     };
     let mut req_uefi = InstallRequest {
@@ -1364,10 +1340,164 @@ fn grub_mode_controls_erase_disk_efi_vs_legacy_layout() {
         ..Default::default()
     };
     req_uefi.parch.bootloader = BootloaderBackend::Grub;
-    req_uefi.parch.grub_mode = GrubMode::Uefi;
+    req_uefi.parch.grub_mode = GrubMode::Bios;
     let mut ctx_uefi = MountContext::new(PathBuf::from("/mnt/dry-grub-erase-uefi"), true, |_| {});
-    let prep_uefi = prepare_storage(&req_uefi, &probe_bios, &cfg, &mut ctx_uefi)
+    let prep_uefi = prepare_storage(&req_uefi, &probe_uefi, &cfg, &mut ctx_uefi)
         .expect("test operation failed");
     assert_eq!(prep_uefi.efi_partition, "/dev/vda1");
     assert_eq!(prep_uefi.root_partition, "/dev/vda2");
+
+    // Host Legacy BIOS + GRUB => Legacy BIOS MBR layout (no EFI partition) even if grub_mode says Uefi
+    let probe_bios = SystemProbe {
+        is_uefi: false,
+        disks: vec![disk],
+        ..Default::default()
+    };
+    let mut req_bios = InstallRequest {
+        storage: StoragePlan {
+            mode: PartitionMode::Erase,
+            target_disk: "/dev/vda".into(),
+            filesystem: FilesystemType::Btrfs,
+            swap_mode: SwapMode::None,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    req_bios.parch.bootloader = BootloaderBackend::Grub;
+    req_bios.parch.grub_mode = GrubMode::Uefi;
+    let mut ctx_bios = MountContext::new(PathBuf::from("/mnt/dry-grub-erase-bios"), true, |_| {});
+    let prep_bios = prepare_storage(&req_bios, &probe_bios, &cfg, &mut ctx_bios)
+        .expect("test operation failed");
+    assert!(prep_bios.efi_partition.is_empty());
+    assert_eq!(prep_bios.root_partition, "/dev/vda1");
+}
+
+#[test]
+fn effective_target_uefi_follows_host_firmware() {
+    let mut settings = ParchSettings {
+        bootloader: BootloaderBackend::Refind,
+        grub_mode: GrubMode::Uefi,
+        ..Default::default()
+    };
+    let probe_bios = SystemProbe {
+        is_uefi: false,
+        ..Default::default()
+    };
+    let probe_uefi = SystemProbe {
+        is_uefi: true,
+        ..Default::default()
+    };
+    assert!(!settings.effective_target_uefi(&probe_bios));
+    assert!(settings.effective_target_uefi(&probe_uefi));
+
+    settings.bootloader = BootloaderBackend::Grub;
+    settings.grub_mode = GrubMode::Bios;
+    assert!(settings.effective_target_uefi(&probe_uefi));
+    settings.grub_mode = GrubMode::Uefi;
+    assert!(!settings.effective_target_uefi(&probe_bios));
+}
+
+#[test]
+fn encrypted_erase_with_refind_creates_unencrypted_boot_and_safe_luks_invocation() {
+    let cfg = load_config(None).expect("test operation failed");
+    let disk = DiskInfo {
+        path: "/dev/vda".into(),
+        name: "vda".into(),
+        size_bytes: 80 * 1024 * 1024 * 1024,
+        ..Default::default()
+    };
+    let probe = SystemProbe {
+        is_uefi: true,
+        disks: vec![disk],
+        ..Default::default()
+    };
+    let mut req = InstallRequest {
+        storage: StoragePlan {
+            mode: PartitionMode::Erase,
+            target_disk: "/dev/vda".into(),
+            filesystem: FilesystemType::Btrfs,
+            encrypt: true,
+            luks_passphrase: "secret".into(),
+            swap_mode: SwapMode::None,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    req.parch.bootloader = BootloaderBackend::Refind;
+    let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logs_c = std::sync::Arc::clone(&logs);
+    let mut ctx = MountContext::new(PathBuf::from("/mnt/dry-luks-refind"), true, move |l| {
+        if let Ok(mut g) = logs_c.lock() {
+            g.push(l.to_string());
+        }
+    });
+    let prep = prepare_storage(&req, &probe, &cfg, &mut ctx).expect("test operation failed");
+    assert_eq!(prep.efi_partition, "/dev/vda1");
+    assert_eq!(prep.boot_partition, "/dev/vda2");
+    assert_eq!(prep.luks_backing_partition, "/dev/vda3");
+    let joined = logs.lock().map(|g| g.join("\n")).unwrap_or_default();
+    assert!(
+        joined.contains("luksFormat --type luks2 --pbkdf pbkdf2 --batch-mode --key-file=-"),
+        "expected safe luksFormat args: {joined}"
+    );
+    assert!(
+        joined.contains("open --key-file=- /dev/vda3 parch_crypt"),
+        "expected cryptsetup open with --key-file=- before positional args: {joined}"
+    );
+}
+
+#[test]
+fn refresh_btrfs_mounts_top_level_subvolid5() {
+    let cfg = load_config(None).expect("test operation failed");
+    let disk = DiskInfo {
+        path: "/dev/vda".into(),
+        name: "vda".into(),
+        size_bytes: 80 * 1024 * 1024 * 1024,
+        partitions: vec![
+            PartitionInfo {
+                path: "/dev/vda1".into(),
+                fs_type: "fat32".into(),
+                flags: vec!["esp".into()],
+                size_bytes: 512 * 1024 * 1024,
+                ..Default::default()
+            },
+            PartitionInfo {
+                path: "/dev/vda2".into(),
+                fs_type: "btrfs".into(),
+                size_bytes: 60 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let probe = SystemProbe {
+        is_uefi: true,
+        disks: vec![disk],
+        ..Default::default()
+    };
+    let req = InstallRequest {
+        storage: StoragePlan {
+            mode: PartitionMode::Refresh,
+            target_disk: "/dev/vda".into(),
+            refresh_root_partition: "/dev/vda2".into(),
+            refresh_efi_partition: "/dev/vda1".into(),
+            filesystem: FilesystemType::Btrfs,
+            swap_mode: SwapMode::None,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logs_c = std::sync::Arc::clone(&logs);
+    let mut ctx = MountContext::new(PathBuf::from("/mnt/dry-refresh-btrfs"), true, move |l| {
+        if let Ok(mut g) = logs_c.lock() {
+            g.push(l.to_string());
+        }
+    });
+    let _prep = prepare_storage(&req, &probe, &cfg, &mut ctx).expect("test operation failed");
+    let joined = logs.lock().map(|g| g.join("\n")).unwrap_or_default();
+    assert!(
+        joined.contains("-o subvolid=5 /dev/vda2"),
+        "expected subvolid=5 top-level mount during refresh: {joined}"
+    );
 }

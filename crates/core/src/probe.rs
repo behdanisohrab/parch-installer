@@ -239,7 +239,7 @@ pub fn probe_gpus() -> (Vec<GpuDevice>, bool, NvidiaSupport) {
                 .ok()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
                 .unwrap_or_default();
-            if !seen_slots.insert(pci_slot.clone()) {
+            if !pci_slot.is_empty() && !seen_slots.insert(pci_slot.clone()) {
                 continue;
             }
 
@@ -345,10 +345,18 @@ fn check_smart_health(disk_path: &str) -> Option<bool> {
 }
 
 fn detect_live_boot_source_disk() -> Option<String> {
-    let src = run_cmd_stdout("findmnt", &["-n", "-o", "SOURCE", "/run/archiso/bootmnt"]);
-    if src.is_empty() || !src.starts_with("/dev/") {
+    let raw = run_cmd_stdout(
+        "findmnt",
+        &["-n", "--first-only", "-o", "SOURCE", "/run/archiso/bootmnt"],
+    );
+    let src_raw = raw.split('[').next().unwrap_or("").trim();
+    if src_raw.is_empty() || !src_raw.starts_with("/dev/") {
         return None;
     }
+    let src = fs::canonicalize(src_raw)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| src_raw.to_string());
     let pkname = run_cmd_stdout("lsblk", &["-no", "PKNAME", &src]);
     if !pkname.is_empty() {
         Some(format!("/dev/{pkname}"))
@@ -400,19 +408,29 @@ fn probe_min_shrink_and_hibernation(part: &mut PartitionInfo) {
             }
         }
     } else if fs_lower == "btrfs" {
-        let existing_mnt = run_cmd_stdout("findmnt", &["-n", "-o", "TARGET", &part.path]);
+        let existing_mnt = run_cmd_stdout(
+            "findmnt",
+            &["-n", "--first-only", "-o", "TARGET", &part.path],
+        )
+        .lines()
+        .next()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
         let (target_mnt, temp_mounted) = if !existing_mnt.is_empty() {
             (existing_mnt, false)
         } else {
-            let tmp = Path::new("/run/parch-probe-btrfs");
-            if fs::create_dir_all(tmp).is_ok()
+            let tmp = PathBuf::from(format!("/run/parch-probe-btrfs-{}", std::process::id()));
+            let tmp_s = tmp.to_string_lossy().to_string();
+            let _ = Command::new("umount").arg(&tmp_s).output();
+            if fs::create_dir_all(&tmp).is_ok()
                 && Command::new("mount")
-                    .args(["-o", "ro", &part.path, "/run/parch-probe-btrfs"])
+                    .args(["-o", "ro", &part.path, &tmp_s])
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(false)
             {
-                ("/run/parch-probe-btrfs".to_string(), true)
+                (tmp_s, true)
             } else {
                 (String::new(), false)
             }
@@ -1251,10 +1269,21 @@ pub fn probe_refresh_home(root_partition: &str) -> RefreshHomeProbe {
         return res;
     }
 
-    let existing_mnt = run_cmd_stdout("findmnt", &["-n", "-o", "TARGET", root_partition]);
+    let existing_mnt = run_cmd_stdout(
+        "findmnt",
+        &["-n", "--first-only", "-o", "TARGET", root_partition],
+    )
+    .lines()
+    .next()
+    .map(str::trim)
+    .unwrap_or("")
+    .to_string();
     // For Btrfs we want the top-level subvolume (`subvolid=5`) so `@home` is always visible.
     let need_temp_mount = existing_mnt.is_empty() || fs_type == "btrfs";
-    let tmp_mnt = PathBuf::from("/run/parch-probe-refresh-home");
+    let tmp_mnt = PathBuf::from(format!(
+        "/run/parch-probe-refresh-home-{}",
+        std::process::id()
+    ));
     let (mount_root, mounted_here) = if !need_temp_mount {
         (PathBuf::from(existing_mnt), false)
     } else {
@@ -1263,22 +1292,25 @@ pub fn probe_refresh_home(root_partition: &str) -> RefreshHomeProbe {
             return res;
         }
         let _ = Command::new("umount").arg(&tmp_mnt).output();
-        let mut args = vec![
-            "-o",
-            if fs_type == "btrfs" {
-                "ro,subvolid=5"
-            } else {
-                "ro"
-            },
-        ];
-        args.push(root_partition);
         let tmp_s = tmp_mnt.to_string_lossy().to_string();
-        args.push(&tmp_s);
-        let ok = Command::new("mount")
-            .args(&args)
+        let primary_opts = if fs_type == "btrfs" {
+            "ro,subvolid=5"
+        } else {
+            "ro"
+        };
+        let mut ok = Command::new("mount")
+            .args(["-o", primary_opts, root_partition, &tmp_s])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
+        if !ok && fs_type == "btrfs" && !existing_mnt.is_empty() {
+            // If another Btrfs subvolume is already mounted read-write, match RW options for subvolid=5.
+            ok = Command::new("mount")
+                .args(["-o", "subvolid=5", root_partition, &tmp_s])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        }
         if !ok {
             res.error = format!("Could not mount {root_partition} read-only to inspect /home.");
             return res;

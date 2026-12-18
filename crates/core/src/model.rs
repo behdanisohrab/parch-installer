@@ -594,12 +594,9 @@ impl Default for ParchSettings {
 
 impl ParchSettings {
     /// Resolves whether the installed system will boot in UEFI (`true`) or Legacy BIOS (`false`) mode.
+    /// Legacy BIOS hosts never allow rEFInd, and UEFI hosts always install GRUB in UEFI mode.
     pub fn effective_target_uefi(&self, probe: &SystemProbe) -> bool {
-        match self.bootloader {
-            BootloaderBackend::Refind if probe.is_uefi => true,
-            BootloaderBackend::Refind => self.grub_mode.effective_is_uefi(false),
-            BootloaderBackend::Grub => self.grub_mode.effective_is_uefi(probe.is_uefi),
-        }
+        probe.is_uefi
     }
 }
 

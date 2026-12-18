@@ -89,7 +89,15 @@ impl LocalePage {
         configure_combo_row(&imp.locale_row, false);
         imp.locale_row
             .set_model(Some(&gtk4::StringList::new(&loc_refs)));
-        if let Some(pos) = locales.iter().position(|l| l == default_loc) {
+        let initial_loc = if locales.iter().any(|l| l == default_loc) {
+            default_loc.to_string()
+        } else {
+            locales
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "en_US.UTF-8".to_string())
+        };
+        if let Some(pos) = locales.iter().position(|l| l == &initial_loc) {
             imp.locale_row.set_selected(pos as u32);
         }
 
@@ -99,6 +107,7 @@ impl LocalePage {
         } else {
             "UTC".to_string()
         };
+        on_change(&initial_tz, &initial_loc);
 
         let mut rows: Vec<(String, adw::ActionRow)> = Vec::new();
         for z in &zones {
@@ -274,7 +283,7 @@ impl KeyboardPage {
         for (code, title) in &layouts {
             let r = adw::ActionRow::builder()
                 .title(title)
-                .subtitle(format!("Layout code: {code}"))
+                .subtitle(crate::tr_args("kb-layout-code", &[("code", code)]))
                 .activatable(true)
                 .build();
             imp.kb_list.append(&r);
@@ -291,9 +300,12 @@ impl KeyboardPage {
             let cb = Rc::clone(&on_change);
             move |layout: &str, variant: &str| {
                 let desc = if variant.is_empty() {
-                    format!("Layout: {layout}")
+                    crate::tr_args("kb-selected-layout", &[("layout", layout)])
                 } else {
-                    format!("Layout: {layout} | Variant: {variant}")
+                    crate::tr_args(
+                        "kb-selected-layout-variant",
+                        &[("layout", layout), ("variant", variant)],
+                    )
                 };
                 xkb_row.set_subtitle(&desc);
                 cb(layout, variant);

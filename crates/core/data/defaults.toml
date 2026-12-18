@@ -156,8 +156,8 @@ kernel_rel_paths = [
 ]
 
 [bootloader]
-backend = "refind"                # refind | grub (automatically falls back to grub on Legacy BIOS)
-grub_mode = "auto"                # auto | uefi | bios (target firmware when using GRUB)
+backend = "refind"                # refind | grub (automatically locked to grub on Legacy BIOS)
+grub_mode = "auto"                # Firmware target automatically follows host UEFI vs Legacy BIOS
 experimental_enabled = true       # Enabled by default; set false in ISO config to restrict to GRUB
 allowed_backends = ["refind", "grub"]
 allow_user_selection = true       # Show bootloader selector in Parch Settings by default
@@ -190,6 +190,7 @@ enable_power_services = true
 # Live-only packages removed from the installed target system via pacman -Rns.
 remove = [
   "parch-installer",
+  "archinstall",
   "arch-install-scripts",
 ]
 

@@ -123,9 +123,9 @@ pub fn build_choice_plugin_page(
         }
     };
 
+    type PluginOptionRow = (bool, gtk4::CheckButton, adw::ActionRow, gtk4::Label);
     let mut first_btn: Option<gtk4::CheckButton> = None;
-    let option_rows: Rc<RefCell<Vec<(bool, adw::ActionRow, gtk4::Label)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    let option_rows: Rc<RefCell<Vec<PluginOptionRow>>> = Rc::new(RefCell::new(Vec::new()));
 
     for opt in &spec.options {
         let row = adw::ActionRow::builder()
@@ -145,7 +145,7 @@ pub fn build_choice_plugin_page(
         }
 
         let badge = gtk4::Label::builder()
-            .label("Requires Online Mode")
+            .label(crate::tr("plugin-requires-online"))
             .valign(gtk4::Align::Center)
             .visible(false)
             .build();
@@ -177,7 +177,7 @@ pub fn build_choice_plugin_page(
         group.add(&row);
         option_rows
             .borrow_mut()
-            .push((opt.requires_online, row, badge));
+            .push((opt.requires_online, btn, row, badge));
     }
 
     root.append(&group);
@@ -186,12 +186,25 @@ pub fn build_choice_plugin_page(
         let st_c = Rc::clone(&state);
         let rows_c = Rc::clone(&option_rows);
         Rc::new(move || {
-            let st = st_c.borrow();
-            let online = st.request.parch.online_mode && st.probe.internet_connected;
-            for (req_online, r, b) in rows_c.borrow().iter() {
+            let online = {
+                let st = st_c.borrow();
+                st.request.parch.online_mode && st.probe.internet_connected
+            };
+            let rows = rows_c.borrow();
+            let mut active_requires_online = false;
+            for (req_online, btn, r, b) in rows.iter() {
                 if *req_online {
                     r.set_sensitive(online);
+                    b.set_label(&crate::tr("plugin-requires-online"));
                     b.set_visible(!online);
+                    if btn.is_active() {
+                        active_requires_online = true;
+                    }
+                }
+            }
+            if !online && active_requires_online {
+                if let Some((_, fallback_btn, _, _)) = rows.iter().find(|(req, _, _, _)| !*req) {
+                    fallback_btn.set_active(true);
                 }
             }
         })

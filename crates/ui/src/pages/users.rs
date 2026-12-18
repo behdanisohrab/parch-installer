@@ -217,21 +217,31 @@ impl UsersPage {
 
         imp.scan_btn.connect_clicked(move |_| on_scan_migration());
 
-        // Auto-suggest username from full name if empty (keep hostname at its default)
+        // Auto-suggest username from full name until manually edited by the user
         {
             let uname_row = imp.username_row.clone();
+            let last_suggested = Rc::new(RefCell::new(String::new()));
             let obj_c = obj.clone();
             let st_c = Rc::clone(&state);
             imp.full_name_row.connect_changed(move |r| {
-                if uname_row.text().trim().is_empty() {
-                    let suggested: String = r
+                let current_uname = uname_row.text().trim().to_string();
+                let prev_suggested = last_suggested.borrow().clone();
+                if current_uname.is_empty()
+                    || (!prev_suggested.is_empty() && current_uname == prev_suggested)
+                {
+                    let filtered: String = r
                         .text()
                         .to_lowercase()
                         .chars()
-                        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+                        .collect();
+                    let suggested: String = filtered
+                        .trim_start_matches(|c: char| !c.is_ascii_lowercase() && c != '_')
+                        .chars()
                         .take(20)
                         .collect();
-                    if !suggested.is_empty() {
+                    *last_suggested.borrow_mut() = suggested.clone();
+                    if suggested != current_uname {
                         uname_row.set_text(&suggested);
                     }
                 }
@@ -516,7 +526,8 @@ impl UsersPage {
                     }
                     PartitionMode::Refresh => {
                         sp.refresh_root_partition == cand.partition
-                            && sp.filesystem == parch_installer_core::model::FilesystemType::Ext4
+                            && (sp.filesystem == parch_installer_core::model::FilesystemType::Ext4
+                                || sp.refresh_home_migration.is_some())
                     }
                     PartitionMode::Alongside => false,
                 };

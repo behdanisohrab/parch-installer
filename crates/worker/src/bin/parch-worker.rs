@@ -136,7 +136,19 @@ fn main() -> Result<()> {
 
     if let Some(plan_path) = plan_file {
         let _lock = if !dry_run && nix::unistd::geteuid().is_root() {
-            acquire_process_lock()
+            match acquire_process_lock() {
+                Some(f) => Some(f),
+                None => {
+                    emit_event(
+                        &WorkerEvent::Failed {
+                            title: "Installer Already Running".to_string(),
+                            details: format!("Another installation process holds {LOCK_PATH}."),
+                        },
+                        &log_handle,
+                    );
+                    std::process::exit(1);
+                }
+            }
         } else {
             None
         };
