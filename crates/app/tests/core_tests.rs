@@ -1618,8 +1618,12 @@ fn test_erase_raid1_lvm_uefi_and_bios_dry_run() {
 
     assert_eq!(prep.raid_devices, vec!["/dev/md/parch_root".to_string()]);
     assert_eq!(prep.secondary_efi_partitions, vec!["/dev/sdb1".to_string()]);
+    assert_eq!(
+        prep.secondary_boot_partitions,
+        vec!["/dev/sdb2".to_string()]
+    );
     assert!(!prep.boot_partition.is_empty());
-    assert!(joined.contains("mdadm --create --verbose --run --metadata=1.2 --homehost=any --level 1 --raid-devices 2 --name parch_root /dev/md/parch_root /dev/sda3 /dev/sdb2"));
+    assert!(joined.contains("mdadm --create --verbose --run --metadata=1.2 --homehost=any --level 1 --raid-devices 2 --name parch_root /dev/md/parch_root /dev/sda3 /dev/sdb3"));
     assert!(joined.contains("vgcreate -y vgraid /dev/md/parch_root"));
     assert!(joined.contains("Would generate /etc/mdadm.conf"));
 
@@ -1750,4 +1754,177 @@ fn test_manual_raid_and_lvm_ops_dry_run() {
     assert!(joined.contains("vgcreate -y vgmanual /dev/md/custom_md"));
     assert!(joined.contains("lvcreate -y -l 100%FREE -n root vgmanual"));
     assert!(joined.contains("mkfs.ext4 -F -L ParchRoot /dev/vgmanual/root"));
+}
+
+#[test]
+fn test_erase_rejects_invalid_vg_name_before_wiping_disk() {
+    let cfg = load_config(None).expect("test operation failed");
+    let probe = SystemProbe {
+        is_uefi: true,
+        disks: vec![DiskInfo {
+            path: "/dev/vda".into(),
+            name: "vda".into(),
+            size_bytes: 80 * 1024 * 1024 * 1024,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let req = InstallRequest {
+        storage: StoragePlan {
+            mode: PartitionMode::Erase,
+            target_disk: "/dev/vda".into(),
+            erase_use_lvm: true,
+            erase_vg_name: "-invalid/vg".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logs_c = std::sync::Arc::clone(&logs);
+    let mut ctx = MountContext::new(PathBuf::from("/mnt/dry-bad-vg"), true, move |l| {
+        if let Ok(mut g) = logs_c.lock() {
+            g.push(l.to_string());
+        }
+    });
+    assert!(prepare_storage(&req, &probe, &cfg, &mut ctx).is_err());
+    let joined = logs.lock().map(|g| g.join("\n")).unwrap_or_default();
+    assert!(
+        !joined.contains("wipefs") && !joined.contains("sfdisk"),
+        "must reject invalid VG name before any destructive command: {joined}"
+    );
+}
+
+#[test]
+fn test_manual_existing_raid_under_lvm_detects_both_layers() {
+    let cfg = load_config(None).expect("test operation failed");
+    let probe = SystemProbe {
+        is_uefi: true,
+        disks: vec![
+            DiskInfo {
+                path: "/dev/sda".into(),
+                name: "sda".into(),
+                size_bytes: 80 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+            DiskInfo {
+                path: "/dev/sdb".into(),
+                name: "sdb".into(),
+                size_bytes: 80 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+        ],
+        raid_arrays: vec![parch_installer_core::model::RaidArrayInfo {
+            path: "/dev/md0".into(),
+            name: "md0".into(),
+            level: "raid1".into(),
+            members: vec!["/dev/sda2".into(), "/dev/sdb2".into()],
+            ..Default::default()
+        }],
+        lvm_vgs: vec![parch_installer_core::model::LvmVgInfo {
+            name: "vgexisting".into(),
+            pvs: vec!["/dev/md0".into()],
+            ..Default::default()
+        }],
+        lvm_lvs: vec![parch_installer_core::model::LvmLvInfo {
+            path: "/dev/vgexisting/root".into(),
+            vg_name: "vgexisting".into(),
+            name: "root".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let req = InstallRequest {
+        storage: StoragePlan {
+            mode: PartitionMode::Manual,
+            manual: Some(ManualPartitionConfig {
+                root_partition: "/dev/vgexisting/root".into(),
+                efi_partition: "/dev/sda1".into(),
+                root_filesystem: FilesystemType::Ext4,
+                format_root: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ctx = MountContext::new(PathBuf::from("/mnt/dry-existing-raid-lvm"), true, |_| {});
+    let prep = prepare_storage(&req, &probe, &cfg, &mut ctx).expect("test operation failed");
+    assert_eq!(prep.lvm_vg_name, "vgexisting");
+    assert_eq!(prep.raid_devices, vec!["/dev/md0".to_string()]);
+    assert_eq!(
+        prep.raid_member_disks,
+        vec!["/dev/sda".to_string(), "/dev/sdb".to_string()]
+    );
+}
+
+#[test]
+fn test_manual_raid_create_rejects_duplicate_and_odd_raid10() {
+    let cfg = load_config(None).expect("test operation failed");
+    let probe = SystemProbe {
+        is_uefi: true,
+        disks: vec![
+            DiskInfo {
+                path: "/dev/sda".into(),
+                name: "sda".into(),
+                size_bytes: 80 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+            DiskInfo {
+                path: "/dev/sdb".into(),
+                name: "sdb".into(),
+                size_bytes: 80 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+            DiskInfo {
+                path: "/dev/sdc".into(),
+                name: "sdc".into(),
+                size_bytes: 80 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let dup_req = InstallRequest {
+        storage: StoragePlan {
+            mode: PartitionMode::Manual,
+            manual_raid_ops: vec![parch_installer_core::model::ManualRaidOp::Create {
+                name: "dup".into(),
+                level: parch_installer_core::model::RaidLevel::Raid1,
+                members: vec!["/dev/sda2".into(), "/dev/sda2".into()],
+            }],
+            manual: Some(ManualPartitionConfig {
+                root_partition: "/dev/md/dup".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ctx = MountContext::new(PathBuf::from("/mnt/dry-dup-raid"), true, |_| {});
+    assert!(prepare_storage(&dup_req, &probe, &cfg, &mut ctx).is_err());
+
+    let odd_r10_req = InstallRequest {
+        storage: StoragePlan {
+            mode: PartitionMode::Manual,
+            manual_raid_ops: vec![parch_installer_core::model::ManualRaidOp::Create {
+                name: "r10".into(),
+                level: parch_installer_core::model::RaidLevel::Raid10,
+                members: vec![
+                    "/dev/sda2".into(),
+                    "/dev/sdb2".into(),
+                    "/dev/sdc2".into(),
+                    "/dev/sdd2".into(),
+                    "/dev/sde2".into(),
+                ],
+            }],
+            manual: Some(ManualPartitionConfig {
+                root_partition: "/dev/md/r10".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ctx2 = MountContext::new(PathBuf::from("/mnt/dry-odd-r10"), true, |_| {});
+    assert!(prepare_storage(&odd_r10_req, &probe, &cfg, &mut ctx2).is_err());
 }

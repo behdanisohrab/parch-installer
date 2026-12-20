@@ -8,8 +8,10 @@ use std::f64::consts::FRAC_PI_2;
 use std::rc::Rc;
 
 use crate::{configure_combo_row, format_gib, format_mib, set_a11y_label, SharedState};
-use parch_installer_core::config::{get_f64, get_str, get_u64};
-use parch_installer_core::disk::{effective_swap_mib, parent_disk_path, partition_path};
+use parch_installer_core::config::{get_bool, get_f64, get_str, get_u64};
+use parch_installer_core::disk::{
+    effective_swap_mib, parent_disk_path, partition_path, sanitize_md_name,
+};
 use parch_installer_core::model::{
     is_extended_part_type, is_mbr_table, AlongsideConfig, BootloaderBackend, DiskInfo,
     FilesystemType, ManualLvmOp, ManualPartitionConfig, ManualRaidOp, PartitionInfo, PartitionMode,
@@ -603,6 +605,19 @@ impl PartitionPage {
         }
 
         {
+            let (default_use_lvm, default_vg_name, allow_software_raid) = {
+                let st = state.borrow();
+                (
+                    get_bool(&st.cfg, "partition", "default_use_lvm", false),
+                    get_str(&st.cfg, "partition", "default_vg_name", "vgparch").to_string(),
+                    get_bool(&st.cfg, "partition", "allow_software_raid", true),
+                )
+            };
+            imp.erase_lvm_row.set_active(default_use_lvm);
+            imp.erase_vg_name_row.set_text(&default_vg_name);
+            imp.erase_vg_name_row.set_visible(default_use_lvm);
+            imp.erase_raid_row.set_visible(allow_software_raid);
+
             let raid_labels: Vec<&str> =
                 RaidLevel::SELECTABLE.iter().map(RaidLevel::label).collect();
             imp.erase_raid_level_row
@@ -4525,7 +4540,7 @@ impl PartitionPage {
         }
         for op in &st.request.storage.manual_raid_ops {
             if let ManualRaidOp::Create { name, .. } = op {
-                let p = format!("/dev/md/{}", name.trim());
+                let p = format!("/dev/md/{}", sanitize_md_name(name));
                 if !devs.contains(&p) {
                     devs.push(p);
                 }
@@ -4625,17 +4640,13 @@ impl PartitionPage {
             if members.len() < level.min_disks() {
                 return;
             }
-            let name = name_entry.text().trim().to_string();
+            let name = sanitize_md_name(&name_entry.text());
             st_c.borrow_mut()
                 .request
                 .storage
                 .manual_raid_ops
                 .push(ManualRaidOp::Create {
-                    name: if name.is_empty() {
-                        "parch_root".to_string()
-                    } else {
-                        name
-                    },
+                    name,
                     level,
                     members,
                 });
@@ -4798,6 +4809,33 @@ impl PartitionPage {
                 2 => "swap",
                 _ => "",
             };
+            if mp == "/" && !matches!(filesystem.as_str(), "btrfs" | "ext4") {
+                let err = adw::AlertDialog::builder()
+                    .heading("Unsupported Root Filesystem")
+                    .body("Root (/) currently supports only btrfs or ext4.")
+                    .build();
+                err.add_response("ok", "OK");
+                err.present(Some(&obj_c));
+                return;
+            }
+            if mp == "/home" && filesystem == "swap" {
+                let err = adw::AlertDialog::builder()
+                    .heading("Invalid /home Filesystem")
+                    .body("Swap cannot be mounted at /home.")
+                    .build();
+                err.add_response("ok", "OK");
+                err.present(Some(&obj_c));
+                return;
+            }
+            if mp == "swap" && filesystem != "swap" {
+                let err = adw::AlertDialog::builder()
+                    .heading("Invalid Swap Filesystem")
+                    .body("Select the 'swap' filesystem when assigning the swap mountpoint.")
+                    .build();
+                err.add_response("ok", "OK");
+                err.present(Some(&obj_c));
+                return;
+            }
             let lv_path = format!("/dev/{vg_name}/{lv_name}");
             st_c.borrow_mut()
                 .request
@@ -4915,11 +4953,12 @@ impl PartitionPage {
         st.request.storage.erase_use_lvm = imp.erase_lvm_row.is_active();
         let vg_text = imp.erase_vg_name_row.text().trim().to_string();
         st.request.storage.erase_vg_name = if vg_text.is_empty() {
-            "vgparch".to_string()
+            get_str(&st.cfg, "partition", "default_vg_name", "vgparch").to_string()
         } else {
             vg_text
         };
-        st.request.storage.raid_enabled = imp.erase_raid_row.is_active();
+        let allow_raid = get_bool(&st.cfg, "partition", "allow_software_raid", true);
+        st.request.storage.raid_enabled = allow_raid && imp.erase_raid_row.is_active();
         st.request.storage.raid_level = if st.request.storage.raid_enabled {
             RaidLevel::SELECTABLE
                 .get(imp.erase_raid_level_row.selected() as usize)
@@ -5493,7 +5532,11 @@ impl PartitionPage {
                 }
                 for op in &st.request.storage.manual_raid_ops {
                     if let ManualRaidOp::Create { name, level, .. } = op {
-                        lvm_raid_parts.push(format!("Queued /dev/md/{name} ({})", level.label()));
+                        lvm_raid_parts.push(format!(
+                            "Queued /dev/md/{} ({})",
+                            sanitize_md_name(name),
+                            level.label()
+                        ));
                     }
                 }
                 for op in &st.request.storage.manual_lvm_ops {

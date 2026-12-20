@@ -102,6 +102,7 @@ pub struct PreparedTarget {
     pub raid_devices: Vec<String>,
     pub raid_member_disks: Vec<String>,
     pub secondary_efi_partitions: Vec<String>,
+    pub secondary_boot_partitions: Vec<String>,
 }
 
 pub struct CmdOutput {
@@ -930,32 +931,34 @@ pub fn validate_raid_plan(
             continue;
         }
         if !unique.insert(trimmed.to_string()) {
-            bail!("Duplicate disk '{trimmed}' selected in Software RAID array.");
+            bail!("Duplicate device '{trimmed}' selected in Software RAID array.");
         }
-        ensure_not_live_media(trimmed, probe)?;
+        ensure_manual_device_not_live(trimmed, probe)?;
     }
     if unique.len() < min_disks {
         bail!(
-            "{} requires at least {min_disks} disks (selected: {}).",
+            "{} requires at least {min_disks} disks/devices (selected: {}).",
             raid_level.label(),
             unique.len()
         );
     }
     if raid_level == RaidLevel::Raid10 && unique.len() % 2 != 0 {
         bail!(
-            "RAID 10 requires an even number of disks (selected: {}).",
+            "RAID 10 requires an even number of disks/devices (selected: {}).",
             unique.len()
         );
     }
     Ok(())
 }
 
-fn sanitize_md_name(name: &str) -> String {
+pub fn sanitize_md_name(name: &str) -> String {
     let clean: String = name
         .trim()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        .collect();
+        .collect::<String>()
+        .trim_start_matches('-')
+        .to_string();
     if clean.is_empty() {
         "parch_root".to_string()
     } else {
@@ -1197,21 +1200,25 @@ pub fn write_mdadm_conf(prepared: &PreparedTarget, ctx: &MountContext) -> Result
     ];
     for md in &prepared.raid_devices {
         let out = ctx.run("mdadm", &["--detail", "--scan", md], None, false)?;
+        let mut found_any = false;
         for line in out.stdout.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("ARRAY ") {
                 lines.push(trimmed.to_string());
+                found_any = true;
             }
+        }
+        if !found_any {
+            ctx.log(&format!(
+                "Warning: mdadm --detail --scan returned no ARRAY entry for target device {md}; skipping global scan to avoid leaking host arrays."
+            ));
         }
     }
     if lines.len() <= 2 {
-        let scan = ctx.run("mdadm", &["--detail", "--scan"], None, false)?;
-        for line in scan.stdout.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("ARRAY ") {
-                lines.push(trimmed.to_string());
-            }
-        }
+        bail!(
+            "Failed to generate /etc/mdadm.conf: no ARRAY definitions found for target RAID devices ({}).",
+            prepared.raid_devices.join(", ")
+        );
     }
     lines.push(String::new());
     let etc_dir = prepared.target_root.join("etc");
@@ -1901,17 +1908,7 @@ pub fn apply_manual_raid_and_lvm_ops(
                 level,
                 members,
             } => {
-                if *level == RaidLevel::None {
-                    bail!("Manual RAID create requires a valid RAID level.");
-                }
-                if members.len() < level.min_disks() {
-                    bail!(
-                        "{} requires at least {} member devices (got {}).",
-                        level.label(),
-                        level.min_disks(),
-                        members.len()
-                    );
-                }
+                validate_raid_plan(*level, members, probe)?;
                 for m in members {
                     ensure_manual_device_not_live(m, probe)?;
                     teardown_block_device(ctx, m);
@@ -2053,6 +2050,12 @@ pub fn prepare_storage(
                 && (plan.encrypt || need_lvm || use_raid);
             let boot_size_mib = need_unencrypted_boot.then_some(1024);
 
+            if need_lvm {
+                validate_lvm_vg_name(&plan.erase_vg_name)?;
+            }
+            if plan.encrypt && plan.luks_passphrase.is_empty() {
+                bail!("LUKS passphrase cannot be empty when encryption is enabled.");
+            }
             if need_lvm
                 && !ctx.dry_run
                 && (!which_exists("pvcreate")
@@ -2096,18 +2099,26 @@ pub fn prepare_storage(
                 let mut primary_efi = String::new();
                 let mut primary_boot = String::new();
                 let mut secondary_efis = Vec::new();
+                let mut secondary_boots = Vec::new();
 
                 for (idx, disk_path) in plan.raid_disks.iter().enumerate() {
                     let ssd = is_ssd(disk_path, probe);
                     let disk_efi = target_uefi.then_some(efi_size_mib);
-                    let disk_boot = if idx == 0 { boot_size_mib } else { None };
+                    // Mirror /boot size on every RAID member disk so all member partitions stay
+                    // identically sized and secondary disks have a bootable /boot backup for rEFInd.
+                    let disk_boot = boot_size_mib;
                     let (efi_p, boot_p, raid_p) =
                         wipe_and_partition_raid_disk(ctx, disk_path, disk_efi, disk_boot, ssd)?;
                     if idx == 0 {
                         primary_efi = efi_p;
                         primary_boot = boot_p;
-                    } else if !efi_p.is_empty() {
-                        secondary_efis.push(efi_p);
+                    } else {
+                        if !efi_p.is_empty() {
+                            secondary_efis.push(efi_p);
+                        }
+                        if !boot_p.is_empty() {
+                            secondary_boots.push(boot_p);
+                        }
                     }
                     raid_members.push(raid_p);
                 }
@@ -2117,6 +2128,7 @@ pub fn prepare_storage(
                 prepared.raid_devices.push(md_dev.clone());
                 prepared.raid_member_disks = plan.raid_disks.clone();
                 prepared.secondary_efi_partitions = secondary_efis;
+                prepared.secondary_boot_partitions = secondary_boots;
                 if !primary_boot.is_empty() {
                     prepared.boot_partition = primary_boot;
                 }
@@ -2596,32 +2608,63 @@ pub fn prepare_storage(
             prepared.swap_partition = manual.swap_partition.clone();
             prepared.filesystem = manual.root_filesystem;
 
-            if let Some(vg) = infer_lvm_vg_from_path(&manual.root_partition, probe) {
-                prepared.lvm_vg_name = vg;
-                prepared.lvm_root_lv = manual.root_partition.clone();
-            } else if !manual.swap_partition.is_empty() {
-                if let Some(vg) = infer_lvm_vg_from_path(&manual.swap_partition, probe) {
-                    if prepared.lvm_vg_name.is_empty() {
-                        prepared.lvm_vg_name = vg;
-                    }
-                    prepared.lvm_swap_lv = manual.swap_partition.clone();
+            let manual_targets = [
+                manual.root_partition.as_str(),
+                manual.home_partition.as_str(),
+                manual.swap_partition.as_str(),
+                manual.boot_partition.as_str(),
+            ];
+            let mut visited_devs = BTreeSet::new();
+            let mut queue: Vec<String> = manual_targets
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| (*s).to_string())
+                .collect();
+            while let Some(dev) = queue.pop() {
+                if !visited_devs.insert(dev.clone()) {
+                    continue;
                 }
-            }
-            if manual.root_partition.starts_with("/dev/md")
-                && !prepared.raid_devices.contains(&manual.root_partition)
-            {
-                prepared.raid_devices.push(manual.root_partition.clone());
-                if let Some(arr) = probe
-                    .raid_arrays
-                    .iter()
-                    .find(|a| a.path == manual.root_partition)
-                {
+                if let Some(vg) = infer_lvm_vg_from_path(&dev, probe) {
+                    if prepared.lvm_vg_name.is_empty() {
+                        prepared.lvm_vg_name = vg.clone();
+                    }
+                    if dev == manual.root_partition {
+                        prepared.lvm_root_lv = dev.clone();
+                    }
+                    if dev == manual.swap_partition {
+                        prepared.lvm_swap_lv = dev.clone();
+                    }
+                    if let Some(vg_info) = probe.lvm_vgs.iter().find(|v| v.name == vg) {
+                        for pv in &vg_info.pvs {
+                            queue.push(pv.clone());
+                        }
+                    }
+                    for op in &plan.manual_lvm_ops {
+                        match op {
+                            ManualLvmOp::VgCreate { vg_name, pvs } if vg_name == &vg => {
+                                for pv in pvs {
+                                    queue.push(pv.clone());
+                                }
+                            }
+                            ManualLvmOp::VgExtend { vg_name, pv } if vg_name == &vg => {
+                                queue.push(pv.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(arr) = probe.raid_arrays.iter().find(|a| a.path == dev) {
+                    if !prepared.raid_devices.contains(&arr.path) {
+                        prepared.raid_devices.push(arr.path.clone());
+                    }
                     for m in &arr.members {
                         let pd = parent_disk_path(m);
                         if !pd.is_empty() && !prepared.raid_member_disks.contains(&pd) {
                             prepared.raid_member_disks.push(pd);
                         }
                     }
+                } else if dev.starts_with("/dev/md") && !prepared.raid_devices.contains(&dev) {
+                    prepared.raid_devices.push(dev.clone());
                 }
             }
 
@@ -2842,8 +2885,16 @@ pub fn write_fstab(prepared: &PreparedTarget, ctx: &MountContext) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
-    use super::{parent_disk_path, validate_lvm_vg_name, validate_raid_plan};
+    use super::{parent_disk_path, sanitize_md_name, validate_lvm_vg_name, validate_raid_plan};
     use crate::model::{DiskInfo, RaidLevel, SystemProbe};
+
+    #[test]
+    fn sanitize_md_name_strips_leading_dashes_and_invalid_chars() {
+        assert_eq!(sanitize_md_name("--force-evil"), "force-evil");
+        assert_eq!(sanitize_md_name("parch raid/01"), "parchraid01");
+        assert_eq!(sanitize_md_name("---"), "parch_root");
+        assert_eq!(sanitize_md_name("  my_array-1  "), "my_array-1");
+    }
 
     #[test]
     fn parent_disk_path_handles_standard_and_nvme_partitions() {
